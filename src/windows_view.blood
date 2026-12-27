@@ -1,0 +1,280 @@
+namespace bloodzen
+
+priv fn sound_worker(sounds: std.sync.Channel<Vec<u8>>) needs { WaveOutput, std.sys.Stdio } {
+    loop {
+        let bytes = sounds.recv() catch { std.sync.ChannelClosed { .. } => { return } }
+        // SND_MEMORY | SND_NODEFAULT. Keep the buffer alive through synchronous playback.
+        if !valid_wave(bytes) || WaveOutput.sound(bytes, 0, 6) == 0 {
+            std.sys.Stdio.eprintln("BloodZen could not play the local PCM clip.")
+        }
+    }
+}
+
+priv fn viewport(w: u64) -> Viewport needs { Win32 } fails { EngineLimit } {
+    let r = Rect {}
+    let dpi = Win32.dpi(w).to_i32()
+    if Win32.bounds(Win32.child(w, CANVAS), mut r) == 0 || dpi < 48 || dpi > 768 ||
+        r.right <= 0 || r.bottom <= 0 || r.right > 8192 || r.bottom > 8192 ||
+        r.right * r.bottom > 16777216 { fail EngineLimit {} }
+    Viewport { width: r.right, height: r.bottom, dpi, logical_w: r.right * 96 / dpi, logical_h: r.bottom * 96 / dpi }
+}
+
+priv fn paint_fragment(dc: u64, doc: Document, item: Fragment, dpi: i32, scroll: i32) -> bool needs { Win32 } {
+    let left = pixels(item.x, dpi)
+    let top = pixels(item.y - scroll, dpi)
+    let right = pixels(item.x + item.width, dpi)
+    let bottom = pixels(item.y + item.height - scroll, dpi)
+    if item.image != 0 {
+        let index = item.image - 1
+        let media = doc.nodes[item.node].media
+        if media != 0 { index += doc.clips[media - 1].frame }
+        let size = doc.images[index].size
+        let header = BitmapHeader { width: size.width, height: -size.height }
+        return Win32.stretch(dc, left, top, right - left, bottom - top, 0, 0, size.width, size.height,
+            doc.images[index].pixels, header, 0, 0xcc0020) > 0
+    }
+    if item.background != std.u32.MAX && right > left && bottom > top {
+        if !rectangle(dc, Rect { left, top, right, bottom }, item.background) { return false }
+    }
+    if item.border > 0 {
+        let d = std.num.max(1, pixels(item.border, dpi))
+        if !rectangle(dc, Rect { left, top, right, bottom: top + d }, item.edge) ||
+            !rectangle(dc, Rect { left, top: bottom - d, right, bottom }, item.edge) ||
+            !rectangle(dc, Rect { left, top, right: left + d, bottom }, item.edge) ||
+            !rectangle(dc, Rect { left: right - d, top, right, bottom }, item.edge) { return false }
+    }
+    item.text.is_empty() || native_run(dc, dpi, item.face, item.text, true, left, top).height > 0
+}
+
+priv fn paint(dc: u64, session: Session, v: Viewport) -> bool needs { Win32 } {
+    let scroll = session.scroll
+    let deadline = std.perf.now_ns() + 250000000
+    if Win32.mode(dc, 1) == 0 || !rectangle(dc, Rect { right: v.width, bottom: v.height }, 0xffffff) { return false }
+    for item in session.frame.items {
+        if item.y + item.height <= scroll || pixels(item.y - scroll, v.dpi) >= v.height || item.x >= v.logical_w { continue }
+        let clip = item.clip
+        if item.x >= clip.right || item.x + item.width <= clip.left || item.y >= clip.bottom || item.y + item.height <= clip.top { continue }
+        let saved: i32 = 0
+        if clip.bottom != 4000000 || clip.right != 4000000 || clip.top != 0 || clip.left != 0 {
+            saved = Win32.save_dc(dc)
+            if saved == 0 || Win32.clip_dc(dc, pixels(clip.left, v.dpi), pixels(clip.top - scroll, v.dpi),
+                pixels(clip.right, v.dpi), pixels(clip.bottom - scroll, v.dpi)) == 0 { return false }
+        }
+        if std.perf.now_ns() >= deadline || !paint_fragment(dc, session.doc, item, v.dpi, scroll) { return false }
+        if item.target != 0 && item.target == session.focused && (!item.text.is_empty() || item.image != 0) {
+            let bottom = pixels(item.y + item.height - scroll, v.dpi)
+            let bar = Rect { left: pixels(item.x - item.leading_gap, v.dpi), right: pixels(item.x + item.width, v.dpi),
+                top: bottom - std.num.max(2, pixels(3, v.dpi)), bottom }
+            if !rectangle(dc, bar, 0x006bff) { return false }
+        }
+        if saved != 0 && Win32.restore_dc(dc, saved) == 0 { return false }
+    }
+    true
+}
+
+priv fn release_screen(w: u64, dc: u64) needs { Win32 } {
+    let _released = Win32.release_dc(w, dc)
+}
+
+// No GDI handles live in tabs. Publish only complete frames.
+priv fn snapshot(w: u64, session: Session, v: Viewport) -> u64 needs { Win32 } {
+    let dc = Win32.screen(w)
+    if dc == 0 { return 0 }
+    defer release_screen(w, dc)
+    let mem = Win32.memory(dc)
+    if mem == 0 { return 0 }
+    defer free_context(mem)
+    let bitmap = Win32.bitmap(dc, v.width, v.height)
+    if bitmap == 0 { return 0 }
+    let old = Win32.select(mem, bitmap)
+    if old == 0 {
+        discard(bitmap)
+        return 0
+    }
+    let ok = paint(mem, session, v)
+    restore(mem, old)
+    if !ok {
+        discard(bitmap)
+        return 0
+    }
+    bitmap
+}
+
+priv fn finish_page(w: u64, mut b: Browser, move reply: Completion) -> bool needs { Win32, TextMetrics } {
+    if reply.session.doc.nodes.is_empty() { return accept_reply(mut b, move reply) }
+    for i in 0..b.spaces.len() {
+        for j in 0..b.spaces[i].tabs.len() {
+            if b.spaces[i].tabs[j].id != reply.tab { continue }
+            let pending = b.spaces[i].tabs[j].pending.clone()
+            if pending.id != reply.id || !pending.preparing { return false }
+            let selected = b.active == b.spaces[i].id && b.spaces[i].selected == reply.tab
+            let image: u64 = 0
+            try {
+                let v = viewport(w)?
+                reply.session.scroll = target_scroll(b.spaces[i].tabs[j])
+                fit(mut reply.session, v, used_memory(b), pending.deadline)?
+                image = snapshot(w, reply.session, v)
+                if image == 0 { reply.result = .Err(.Drawing) }
+            } catch { EngineLimit { .. } => reply.result = .Err(.DocumentLimit) }
+            let changed = accept_reply(mut b, move reply)
+            if image != 0 {
+                if selected && changed && b.spaces[i].tabs[j].error.is_empty() {
+                    present(Win32.child(w, CANVAS), image)
+                } else { discard(image) }
+            }
+            return changed
+        }
+    }
+    false
+}
+
+priv fn redraw(w: u64, mut b: Browser) needs { Win32, TextMetrics } {
+    let i = space_index(b)
+    let j = tab_index(b.spaces[i])
+    let child = Win32.child(w, CANVAS)
+    if !rendered(b.spaces[i].tabs[j]) {
+        present(child, 0)
+        return
+    }
+    let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+    let image: u64 = 0
+    try {
+        let v = viewport(w)?
+        fit(mut b.spaces[i].tabs[j].session, v, other, std.perf.now_ns() + PREPARE_NS)?
+        image = snapshot(w, b.spaces[i].tabs[j].session, v)
+    } catch { EngineLimit { .. } => image = 0 }
+    present(child, image)
+    if image == 0 {
+        let _notice = set_text(Win32.child(w, STATUS), explain(.Drawing))
+    }
+}
+
+// Pointer and keyboard activation share navigation policy and control state.
+priv fn activate_target(w: u64, mut b: Browser, v: Viewport, id: u64) needs { Win32, TextMetrics } {
+    let i = space_index(b)
+    let j = tab_index(b.spaces[i])
+    b.spaces[i].tabs[j].session.focused = id
+    let link = id != 0 && b.spaces[i].tabs[j].session.doc.nodes[id].tag == "a"
+    let scripted = !b.spaces[i].tabs[j].session.scripts.code.is_empty()
+    let media = b.spaces[i].tabs[j].session.doc.nodes[id].media
+    if media != 0 {
+        let index = media - 1
+        if b.spaces[i].tabs[j].session.doc.clips[index].frames == 0 {
+            b.playback = b.spaces[i].tabs[j].session.doc.clips[index].wav.clone()
+        } else {
+            toggle_video(mut b.spaces[i].tabs[j].session.doc.clips[index], std.perf.now_ns())
+        }
+        redraw(w, mut b)
+        return
+    }
+    if id == 0 && !scripted {
+        redraw(w, mut b)
+        return
+    }
+    if !link || scripted {
+        let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+        try {
+            let allowed = run_action(mut b.spaces[i].tabs[j].session, id, v, other, std.perf.now_ns() + 250000000)?
+            redraw(w, mut b)
+            if !allowed { return }
+        } catch { EngineLimit { .. } => {
+            let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept. Check Ctrl+I.")
+            return
+        } }
+    }
+    if link {
+        let href = attr(b.spaces[i].tabs[j].session.doc.nodes[id].attrs, "href")
+        let target = resolve_link(b.policy, b.spaces[i].tabs[j].session.doc.url, href)
+        if !scripted { redraw(w, mut b) }
+        if target is .Some(url) {
+            b.serial += 1
+            begin(mut b.spaces[i].tabs[j], b.policy, b.serial, url, .None)
+            let _updated = refresh(w, b, "", false)
+        } else {
+            let _blocked = set_text(Win32.child(w, STATUS), "Link blocked by local browsing policy.")
+        }
+    }
+}
+
+priv fn page_input(w: u64, mut b: Browser, msg: Message) -> bool needs { Win32, TextMetrics } {
+    if msg.kind != 0x100 && msg.kind != 0x201 && msg.kind != 0x20a { return false }
+    let i = space_index(b)
+    let j = tab_index(b.spaces[i])
+    if b.spaces[i].tabs[j].session.doc.nodes.is_empty() { return false }
+    let child = Win32.child(w, CANVAS)
+    if msg.kind == 0x100 && (msg.key == 85 || msg.key == 73) && Win32.key(17) < 0 {
+        let info = msg.key == 73
+        let source = !b.spaces[i].tabs[j].source_view || b.spaces[i].tabs[j].info_view != info
+        b.spaces[i].tabs[j].source_view = source
+        b.spaces[i].tabs[j].info_view = info && source
+        let _shown = refresh(w, b, "", true)
+        redraw(w, mut b)
+        let _focus = Win32.focus(if source { Win32.child(w, SOURCE) } else { child })
+        return true
+    }
+    if !rendered(b.spaces[i].tabs[j]) { return false }
+    let address_key = msg.kind == 0x100 && msg.key == 76 && Win32.key(17) < 0
+    if (msg.kind == 0x201 && msg.window != child) || address_key {
+        if b.spaces[i].tabs[j].session.focused != 0 {
+            b.spaces[i].tabs[j].session.focused = 0
+            redraw(w, mut b)
+        }
+        return false
+    }
+    let v = viewport(w) catch { EngineLimit { .. } => { return false } }
+    let scroll = b.spaces[i].tabs[j].session.scroll
+    let keydown = msg.kind == 0x100
+    let page_key = keydown && msg.window == child && Win32.key(17) >= 0
+    if keydown && msg.key == 117 {
+        let _focus = Win32.focus(child)
+        b.spaces[i].tabs[j].session.focused = 0
+        let _first = move_focus(mut b.spaces[i].tabs[j].session, false, v.logical_h)
+        redraw(w, mut b)
+        return true
+    }
+    if page_key && msg.key == 9 {
+        let moved = move_focus(mut b.spaces[i].tabs[j].session, Win32.key(16) < 0, v.logical_h)
+        redraw(w, mut b)
+        return moved
+    }
+    if msg.kind == 0x201 || (page_key && (msg.key == 13 || msg.key == 32)) {
+        if msg.window != child || msg.data < 0 || Win32.send(child, 0x173, 0, 0) == 0 { return false }
+        let id = b.spaces[i].tabs[j].session.focused
+        if keydown {
+            if id == 0 || (msg.data & 0x40000000) != 0 { return true }
+            if msg.key == 32 && b.spaces[i].tabs[j].session.doc.nodes[id].tag == "a" { return true }
+            if msg.key == 13 && b.spaces[i].tabs[j].session.doc.nodes[id].tag == "input" { return true }
+        } else {
+            let _focus = Win32.focus(child)
+            let x = (msg.data % 65536).to_i32()
+            let y = (msg.data / 65536 % 65536).to_i32()
+            id = hit(b.spaces[i].tabs[j].session.frame, scroll, x, y, v.height)
+            if id == 0 {
+                b.spaces[i].tabs[j].session.focused = 0
+                redraw(w, mut b)
+                return true
+            }
+        }
+        activate_target(w, mut b, v, id)
+        return true
+    }
+    let target = scroll
+    if msg.kind == 0x20a {
+        let delta = (msg.key / 65536 % 65536).to_i32()
+        let signed = if delta >= 32768 { delta - 65536 } else { delta }
+        target -= signed * 60 / 120
+    } else if msg.window == child || msg.window == Win32.child(w, ADDRESS) || msg.window == w {
+        let step = std.num.max(1, v.logical_h - 32)
+        if msg.key == 33 { target -= step }
+        else if msg.key == 34 { target += step }
+        else if msg.window != child { return false }
+        else if msg.key == 36 { target = 0 }
+        else if msg.key == 35 { target = b.spaces[i].tabs[j].session.frame.height }
+        else if msg.key == 38 { target -= 32 }
+        else if msg.key == 40 { target += 32 }
+        else { return false }
+    } else { return false }
+    scroll_to(mut b.spaces[i].tabs[j].session, v.logical_h, target)
+    redraw(w, mut b)
+    true
+}

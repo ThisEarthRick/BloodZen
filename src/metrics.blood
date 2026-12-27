@@ -1,0 +1,12 @@
+namespace bloodzen
+
+@repr(C)
+@derive(Copy)
+priv struct Size {
+    width: i32 = 0
+    height: i32 = 0
+}
+
+priv service TextMetrics {
+    fn measure(face: Face, text: str, dpi: i32) -> Size
+}

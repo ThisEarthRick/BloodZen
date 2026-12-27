@@ -1,0 +1,87 @@
+namespace bloodzen
+
+priv struct Raster {
+    size: Size
+    pixels: Vec<u32>
+}
+
+priv fn big16(b: [u8], i: u64) -> u64 {
+    b[i].to_u64() * 256 + b[i + 1].to_u64()
+}
+
+priv fn big32(b: [u8], i: u64) -> u64 {
+    big16(b, i) * 65536 + big16(b, i + 2)
+}
+
+priv fn bounded_size(width: u64, height: u64) -> Option<Size> {
+    if width == 0 || height == 0 || width > 1024 || height > 1024 || width * height > 262144 { return .None }
+    .Some(Size { width: width.to_i32(), height: height.to_i32() })
+}
+
+// Accept only single-frame PNG with bounded chunks. Exclude compressed
+// metadata, embedded color profiles and animation before native decoding.
+priv fn png_size(b: [u8]) -> Option<Size> {
+    if b.len() < 45 || big32(b, 0) != 0x89504e47 || big32(b, 4) != 0x0d0a1a0a ||
+        big32(b, 8) != 13 || big32(b, 12) != 0x49484452 || b[24] != 8 || b[28] != 0 { return .None }
+    let size = bounded_size(big32(b, 16), big32(b, 20))?
+    let i: u64 = 33
+    let data = false
+    let count: u64 = 0
+    while i + 12 <= b.len() && count < 256 {
+        let n = big32(b, i)
+        let kind = big32(b, i + 4)
+        i += 12 + n
+        if i > b.len() { return .None }
+        if kind == 0x49444154 { data = true }
+        else if kind == 0x49454e44 {
+            if data && n == 0 && i == b.len() { return .Some(size) }
+            return .None
+        } else if kind != 0x504c5445 && kind != 0x74524e53 && kind != 0x67414d41 &&
+            kind != 0x73524742 && kind != 0x70485973 && kind != 0x6348524d { return .None }
+        count += 1
+    }
+    .None
+}
+
+// Baseline JPEG only. Require one frame and one scan, ending exactly at EOI.
+priv fn jpeg_size(b: [u8]) -> Option<Size> {
+    if b.len() < 16 || big16(b, 0) != 0xffd8 { return .None }
+    let size: Option<Size> = .None
+    let i: u64 = 2
+    let count: u64 = 0
+    while i + 4 <= b.len() && count < 128 {
+        if b[i] != 255 { return .None }
+        let marker = b[i + 1]
+        i += 2
+        let n = big16(b, i)
+        if n < 2 || i + n > b.len() { return .None }
+        if marker == 192 {
+            if size.is_some() || n < 11 || b[i + 2] != 8 { return .None }
+            size = bounded_size(big16(b, i + 5), big16(b, i + 3))
+            if size.is_none() { return .None }
+        } else if marker == 218 {
+            i += n
+            while i + 1 < b.len() {
+                if b[i] == 255 {
+                    i += 1
+                    if b[i] == 217 && i + 1 == b.len() { return size }
+                    if b[i] != 0 && (b[i] < 208 || b[i] > 215) { return .None }
+                }
+                i += 1
+            }
+            return .None
+        } else if marker != 224 && marker != 219 && marker != 196 && marker != 221 && marker != 254 {
+            return .None
+        }
+        i += n
+        count += 1
+    }
+    .None
+}
+
+priv fn image_size(media: str, b: [u8]) -> Option<Size> {
+    if b.len() > MAX_BODY { return .None }
+    if media == "image/png" { return png_size(b) }
+    if media == "image/jpeg" { return jpeg_size(b) }
+    .None
+}

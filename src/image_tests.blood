@@ -1,0 +1,82 @@
+namespace bloodzen
+
+test "native PNG and JPEG fixtures match dimensions and colors" {
+    provide { std.sys.Host, Codec } {
+        let token: Vec<u64> = [0]
+        assert Codec.startup(mut token, CodecOptions {}, 0) == 0
+        let key = token[0]
+        defer Codec.shutdown(key)
+        for ext in ["png", "jpeg"] {
+            let bytes = std.sys.Fs.read("tests/fixtures/lake.$ext")?
+            let media = "image/$ext"
+            assert image_size(media, bytes).is_some()
+            let req = Request { purpose: .Image, url: "test", id: 1, tab: 2, deadline: 0 }
+            let response = received(req, "test", media, move bytes, 0)
+            if response is .Ok(data) {
+                let raster = decode_image(data) { false }
+                if raster is .Some(img) {
+                    assert img.size.width == 320 && img.size.height == 126 && img.pixels.len() == 40320
+                    if ext == "png" { assert img.pixels[0] == 0xd5e8e3 }
+                    else { assert img.pixels[0] / 65536 >= 240 && img.pixels[0] % 256 < 215 }
+                } else { assert false }
+                let cancelled = decode_image(data) { true }
+                assert cancelled.is_none()
+            } else { assert false }
+        }
+    }
+}
+
+test "subresources have separate permissions and strict type checks" {
+    let p = local_policy()
+    let base = "bloodzen://fixture/gallery.html"
+    let http = "${origin(p)}/dir/gallery.html"
+    assert resolve_for(p, base, "lake.png", .Image).is_some()
+    assert resolve_for(p, base, "lake.jpeg", .Sheet).is_none()
+    assert resolve_for(p, base, "gallery.css", .Sheet).is_some()
+    assert resolve_for(p, base, "../lake.png", .Image).is_none()
+    assert resolve_for(p, http, "bloodzen://fixture/lake.png", .Image).is_none()
+    assert resolve_for(p, base, "${origin(p)}/lake.png", .Image).is_none()
+    assert resolve_link(p, base, "lake.png").is_none()
+    let header = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Type: image/png"
+    assert parse_for(header, .Image).is_ok()
+    assert parse_for(header, .Sheet).is_err() && parse_headers(header).is_err()
+    assert parse_for("$header; charset=utf-8", .Image).is_err()
+    assert image_size("image/jpeg", [255,216,0]).is_none()
+    assert image_size("image/png", [137,80,78,71]).is_none()
+    assert bounded_size(1025, 5).is_none() && bounded_size(600, 600).is_none()
+}
+
+test "linked stylesheet order, responsive image geometry and hit regions" {
+    provide { FixedMetrics } {
+        let doc = tree("<link rel=stylesheet href=a.css><style>body{margin:0;color:blue}</style><a href=b.html><img src=x.png alt=missing></a>")?
+        let sheet = doc.nodes[1].children[0]
+        doc.nodes[sheet].text = "body{color:red} img{width:50%}"
+        let anchor = doc.nodes[2].children[0]
+        let image = doc.nodes[anchor].children[0]
+        doc.nodes[image].image = 1
+        doc.images.push(Raster { size: Size { width: 4, height: 2 }, pixels: Vec.filled<u32>(8, 0) })
+        let styles = compute_styles(doc) { false }?
+        assert styles[2].face.color == 0xff0000
+        let wide = reflow(doc, styles, 400, 96, std.u64.MAX)?
+        let narrow = reflow(doc, styles, 200, 96, std.u64.MAX)?
+        assert wide.height == 100 && narrow.height == 50
+        assert hit(wide, 0, 199, 90, 100) == anchor && hit(narrow, 0, 199, 90, 100) == 0
+    }
+}
+
+test "invalid dimensions, compressed metadata, malformed scans and body budgets" {
+    provide { std.sys.Host } {
+        let png = std.sys.Fs.read("tests/fixtures/lake.png")?
+        png[16] = 1
+        assert png_size(png).is_none()
+        png[16] = 0
+        png[37] = 105
+        assert png_size(png).is_none()
+        let jpeg = std.sys.Fs.read("tests/fixtures/lake.jpeg")?
+        jpeg[3] = 194
+        assert jpeg_size(jpeg).is_none()
+        let req = Request { tab: 1, id: 1, url: "asset", purpose: .Sheet, limit: 3, deadline: 0 }
+        assert received(req, "asset", "text/css", [65, 66, 67, 68], 0).is_err()
+        assert received(req, "asset", "text/css", [255], 0).is_err()
+    }
+}

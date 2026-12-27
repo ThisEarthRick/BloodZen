@@ -1,0 +1,174 @@
+namespace bloodzen
+
+@derive(Eq)
+priv enum Page { Welcome, Blank, About, Source { url: str } }
+
+priv fn title(page: Page) -> str {
+    match page {
+        .Welcome => "Welcome",
+        .Blank => "Blank",
+        .About => "About",
+        .Source { url } => url.clone(),
+    }
+}
+
+priv fn address(page: Page) -> str {
+    match page {
+        .Welcome => "bloodzen://welcome",
+        .Blank => "bloodzen://blank",
+        .About => "bloodzen://about",
+        .Source { url } => url.clone(),
+    }
+}
+
+priv struct HistoryEntry {
+    page: Page
+    scroll: i32 = 0
+}
+
+priv struct Tab {
+    resume: bool = false
+    id: u64
+    history: Vec<HistoryEntry>
+    cursor: u64 = 0
+    error: str = ""
+    pending: Pending = Pending {}
+    preview: str = ""
+    metadata: str = ""
+    session: Session = Session {}
+    source_view: bool = false
+    info_view: bool = false
+}
+
+priv fn rendered(t: Tab) -> bool { !t.session.doc.nodes.is_empty() && !t.source_view }
+
+priv fn tab_title(t: Tab) -> str {
+    if !t.session.doc.title.is_empty() { return t.session.doc.title.clone() }
+    title(current(t))
+}
+
+priv fn make_tab(id: u64, move page: Page) -> Tab {
+    Tab { id, history: [HistoryEntry { page: move page }] }
+}
+
+priv fn current(tab: Tab) -> Page { tab.history[tab.cursor].page.clone() }
+
+priv fn can_forward(tab: Tab) -> bool { tab.cursor + 1 < tab.history.len() }
+
+priv struct Pending {
+    id: u64 = 0
+    url: str = ""
+    target: Option<u64> = .None
+    deadline: u64 = 0
+    sent: bool = false
+    preparing: bool = false
+}
+
+priv fn target_scroll(tab: Tab) -> i32 {
+    if tab.pending.target is .Some(index) {
+        if index == tab.cursor { return tab.session.scroll }
+        return tab.history[index].scroll
+    }
+    0
+}
+
+priv fn commit(mut tab: Tab, move page: Page, target: Option<u64>) {
+    tab.history[tab.cursor].scroll = tab.session.scroll
+    tab.resume = false
+    tab.pending = Pending {}
+    tab.error = ""
+    tab.preview = ""
+    tab.metadata = ""
+    tab.session = Session {}
+    tab.source_view = false
+    tab.info_view = false
+    if target is .Some(index) {
+        tab.cursor = index
+        tab.history[index].page = move page
+        return
+    }
+    if tab.history[tab.cursor].page == page { return }
+    tab.history.truncate(tab.cursor + 1)
+    if tab.history.len() == 256 {
+        let _old = tab.history.try_remove(0)
+    }
+    tab.history.push(HistoryEntry { page: move page })
+    tab.cursor = tab.history.len() - 1
+}
+
+priv fn stop(mut t: Tab, reason: LoadError) {
+    t.pending = Pending {}
+    t.error = explain(reason)
+}
+
+priv fn begin(mut t: Tab, p: Policy, id: u64, input: str, target: Option<u64>) {
+    if input.len() > 2048 {
+        stop(mut t, .Denied)
+        return
+    }
+    for c in input.chars() {
+        if c < 32 || c > 126 {
+            stop(mut t, .Denied)
+            return
+        }
+    }
+    let url = input.trim()
+    match authorize(p, url) {
+        .Err(e) => stop(mut t, e),
+        .Ok(.Internal) => {
+            let page = if url == address(.Welcome) { Page.Welcome } else if url == address(.About) { Page.About } else { Page.Blank }
+            commit(mut t, page, target)
+        },
+        .Ok(_) => {
+            if input != url {
+                stop(mut t, .Denied)
+                return
+            }
+            t.error = ""
+            // Decide reload semantics before a redirect can change the final URL.
+            let entry: Option<u64> = if target.is_none() && address(current(t)) == url { .Some(t.cursor) } else { target }
+            t.pending = Pending { id, url: move url, target: entry, deadline: std.perf.now_ns() + 5000000000 }
+        },
+    }
+}
+
+@derive(Copy)
+priv enum Travel { Back, Forward, Reload }
+
+priv fn revisit(mut t: Tab, p: Policy, id: u64, action: Travel) {
+    let index = match action {
+        .Back => {
+            if t.cursor == 0 { return }
+            t.cursor - 1
+        },
+        .Forward => {
+            if !can_forward(t) { return }
+            t.cursor + 1
+        },
+        .Reload => t.cursor,
+    }
+    let url = address(t.history[index].page)
+    begin(mut t, p, id, url, .Some(index))
+}
+
+priv fn complete(mut t: Tab, move reply: Completion) -> bool {
+    if reply.tab != t.id || reply.id == 0 || t.pending.id != reply.id { return false }
+    if std.perf.now_ns() >= t.pending.deadline {
+        stop(mut t, .Timeout)
+        return true
+    }
+    let target = t.pending.target
+    match move reply.result {
+        .Err(e) => stop(mut t, e),
+        .Ok(doc) => {
+            let kind = if doc.status == 0 { "Fixture" } else { "HTTP ${doc.status}" }
+            let suffix = if doc.truncated { " | Preview truncated" } else { "" }
+            let meta = "$kind | ${doc.media} | ${doc.encoding} | ${doc.bytes.len()} bytes$suffix"
+            commit(mut t, Page.Source { url: move doc.url }, target)
+            t.preview = move doc.preview
+            t.metadata = move meta
+            t.session = move reply.session
+        },
+    }
+    true
+}

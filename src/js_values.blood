@@ -1,0 +1,213 @@
+namespace bloodzen
+
+priv enum JsValue {
+    Url { file: str }, Request { file: str },
+    Undefined, Null, Boolean { value: bool }, Number { value: f64 }, Text { value: str },
+    Function { body: u64, scope: u64 }, Object { id: u64 }, Element { id: u64 },
+    Host { name: str }, Promise { id: u64 }, Response { text: str }, Canvas { id: u64 }
+}
+
+priv struct JsBinding {
+    name: str
+    value: JsValue
+    fixed: bool = false
+}
+
+// Lexical environments and ordinary objects both use bounded property lists.
+// IDs avoid recursive ownership graphs when a closure retains its environment.
+priv struct JsObject {
+    parent: u64 = 0
+    slots: Vec<JsBinding> = []
+}
+
+priv struct JsListener {
+    node: u64
+    event: str
+    callback: JsValue
+    capture: bool
+}
+
+priv struct JsTask {
+    callback: JsValue
+    waiting: bool = false
+    due: u64 = 0
+    source: u64 = 0
+    destination: u64 = 0
+}
+
+priv struct JsState {
+    heap: Vec<JsObject> = [JsObject {}]
+    listeners: Vec<JsListener> = []
+    jobs: Vec<JsTask> = []
+    promises: Vec<Option<JsValue>> = [.None]
+    requests: Vec<str> = []
+    request_ids: Vec<u64> = []
+    steps: u64 = 0
+    bytes: u64 = 0
+    deadline: u64 = std.u64.MAX
+    returning: bool = false
+    thrown: bool = false
+    result: JsValue = .Undefined
+    stopped: bool = false
+    prevented: bool = false
+    event_object: u64 = 0
+}
+
+priv struct Scripts {
+    data_id: u64 = 0
+    data_deadline: u64 = 0
+    completed: u64 = 0
+    remaining: u64 = 0
+    allowance: u64 = 0
+    response: Option<str> = .None
+    code: Vec<JsExpr> = []
+    state: JsState = JsState {}
+    failed: bool = false
+}
+
+priv fn js_charge(mut vm: JsState, amount: u64) fails { ScriptError } {
+    vm.bytes += amount
+    if vm.bytes > 524288 { fail ScriptError {} }
+}
+
+priv fn js_object(mut vm: JsState, parent: u64) -> u64 fails { ScriptError } {
+    if vm.heap.len() >= 1024 || parent >= vm.heap.len() { fail ScriptError {} }
+    let id = vm.heap.len()
+    vm.heap.push(JsObject { parent })
+    id
+}
+
+priv fn js_size(v: JsValue) -> u64 {
+    if v is .Url { file } { return file.len() }
+    if v is .Request { file } { return file.len() }
+    if v is .Text { value } { return value.len() }
+    if v is .Response { text } { return text.len() }
+    0
+}
+
+priv fn js_define(mut vm: JsState, scope: u64, name: str, value: JsValue, fixed: bool) fails { ScriptError } {
+    if vm.heap[scope].slots.len() >= 128 { fail ScriptError {} }
+    for slot in vm.heap[scope].slots {
+        if slot.name == name { fail ScriptError {} }
+    }
+    js_charge(mut vm, 96 + name.len() + js_size(value))?
+    vm.heap[scope].slots.push(JsBinding { name: name.clone(), value: value.clone(), fixed })
+}
+
+priv fn js_owner(vm: JsState, scope: u64, name: str) -> Option<u64> fails { ScriptError } {
+    let id = scope
+    for _i in 0..32 {
+        for slot in vm.heap[id].slots {
+            if slot.name == name { return .Some(id) }
+        }
+        if id == 0 || vm.heap[id].parent == 0 { return .None }
+        id = vm.heap[id].parent
+    }
+    fail ScriptError {}
+}
+
+priv fn js_get(vm: JsState, scope: u64, name: str) -> JsValue fails { ScriptError } {
+    if js_owner(vm, scope, name)? is .Some(id) {
+        for slot in vm.heap[id].slots {
+            if slot.name == name { return slot.value.clone() }
+        }
+    }
+    .Undefined
+}
+
+priv fn js_put(mut vm: JsState, id: u64, name: str, value: JsValue) fails { ScriptError } {
+    for i in 0..vm.heap[id].slots.len() {
+        if vm.heap[id].slots[i].name == name {
+            if vm.heap[id].slots[i].fixed { fail ScriptError {} }
+            let old = js_size(vm.heap[id].slots[i].value)
+            vm.bytes -= old
+            js_charge(mut vm, js_size(value))?
+            vm.heap[id].slots[i].value = value.clone()
+            return
+        }
+    }
+    js_define(mut vm, id, name, value, false)?
+}
+
+priv fn js_text(v: JsValue) -> str fails { ScriptError } {
+    match v {
+        .Url { file } => "bloodzen://fixture/$file",
+        .Text { value } => value.clone(),
+        .Number { value } => {
+            if value >= -9007199254740991.0 && value <= 9007199254740991.0 && value.to_i64().to_f64() == value { return "${value.to_i64()}" }
+            "$value"
+        },
+        .Boolean { value } => if value { "true" } else { "false" },
+        .Null => "null",
+        .Undefined => "undefined",
+        _ => { fail ScriptError {} },
+    }
+}
+
+priv fn js_number(v: JsValue) -> f64 fails { ScriptError } {
+    match v {
+        .Number { value } => value,
+        .Boolean { value } => if value { 1.0 } else { 0.0 },
+        .Null => 0.0,
+        .Text { value } => {
+            let s = value.trim()
+            if s.is_empty() { return 0.0 }
+            std.num.parse_f64(s) ?? { fail ScriptError {} }
+        },
+        _ => { fail ScriptError {} },
+    }
+}
+
+priv fn js_truth(v: JsValue) -> bool {
+    match v {
+        .Null => false,
+        .Undefined => false,
+        .Boolean { value } => value,
+        .Number { value } => value != 0.0 && value == value,
+        .Text { value } => !value.is_empty(),
+        _ => true,
+    }
+}
+
+priv fn js_equal(a: JsValue, b: JsValue) -> bool {
+    match a {
+        .Undefined => b is .Undefined,
+        .Null => b is .Null,
+        .Number { value } => { if b is .Number { value: n } { return value == n } 
+            false },
+        .Boolean { value } => { if b is .Boolean { value: n } { return value == n } 
+            false },
+        .Text { value } => { if b is .Text { value: n } { return value == n } 
+            false },
+        .Element { id } => { if b is .Element { id: n } { return id == n } 
+            false },
+        .Object { id } => { if b is .Object { id: n } { return id == n } 
+            false },
+        .Promise { id } => { if b is .Promise { id: n } { return id == n } 
+            false },
+        .Function { body, scope } => { if b is .Function { body: other, scope: env } { return body == other && scope == env } 
+            false },
+        _ => false,
+    }
+}
+
+priv fn js_binary(op: str, a: JsValue, b: JsValue) -> JsValue fails { ScriptError } {
+    if op == "===" || op == "!==" { return .Boolean { value: js_equal(a, b) == (op == "===") } }
+    if op == "+" && ((a is .Text { .. }) || (b is .Text { .. })) {
+        let s = js_text(a)?
+        s.push(js_text(b)?)
+        if s.len() > 8192 { fail ScriptError {} }
+        return .Text { value: move s }
+    }
+    let x = js_number(a)?
+    let y = js_number(b)?
+    if op == "+" { return .Number { value: x + y } }
+    if op == "-" { return .Number { value: x - y } }
+    if op == "*" { return .Number { value: x * y } }
+    if op == "/" && y != 0.0 { return .Number { value: x / y } }
+    if op == "<" { return .Boolean { value: x < y } }
+    if op == ">" { return .Boolean { value: x > y } }
+    if op == "<=" { return .Boolean { value: x <= y } }
+    if op == ">=" { return .Boolean { value: x >= y } }
+    fail ScriptError {}
+}

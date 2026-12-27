@@ -1,0 +1,98 @@
+namespace bloodzen
+
+// Original test pattern with a moving block on a striped background.
+priv fn sample_avi() -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    let w: u32 = 96
+    let h: u32 = 48
+    let size = w * h * 3
+    let frames: u32 = 20
+    let length = frames * (size + 8)
+    data.push_str("RIFF")
+    data.push_u32_le(216 + length)
+    data.push_str("AVI LIST")
+    data.push_u32_le(192)
+    data.push_str("hdrlavih")
+    data.push_u32_le(56)
+    let header: Vec<u32> = [100000,size*10,0,0,frames,0,1,size,w,h,0,0,0,0]
+    for field in header { data.push_u32_le(field) }
+    data.push_str("LIST")
+    data.push_u32_le(116)
+    data.push_str("strlstrh")
+    data.push_u32_le(56)
+    data.push_str("vidsDIB ")
+    let stream: Vec<u32> = [0,0,0,1,10,0,frames,size,0,0,0,w + h * 65536]
+    for field in stream { data.push_u32_le(field) }
+    data.push_str("strf")
+    let format: Vec<u32> = [40,40,w,h,1 + 24 * 65536,0,size,0,0,0,0]
+    for field in format { data.push_u32_le(field) }
+    data.push_str("LIST")
+    data.push_u32_le(length + 4)
+    data.push_str("movi")
+    for frame in 0..20 {
+        data.push_str("00db")
+        data.push_u32_le(size)
+        for y in 0..48 {
+            for x in 0..96 {
+                let block = x >= frame * 4 && x < frame * 4 + 16 && y >= 16 && y < 32
+                data.push_byte(if block { 78 } else { 94 })
+                data.push_byte(if block { 186 } else { 82 + (y % 8).to_u8() * 4 })
+                data.push_byte(if block { 248 } else { 26 })
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn sample_wave() -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    data.push_str("RIFF")
+    data.push_u32_le(836)
+    data.push_str("WAVEfmt ")
+    data.push_u32_le(16)
+    data.push_u16_le(1)
+    data.push_u16_le(1)
+    data.push_u32_le(8000)
+    data.push_u32_le(8000)
+    data.push_u16_le(1)
+    data.push_u16_le(8)
+    data.push_str("data")
+    data.push_u32_le(800)
+    for _i in 0..800 { data.push_byte(128) }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+test "PCM checks reject malformed sizes and unsupported codecs" {
+    let b = sample_wave()
+    assert valid_wave(b)
+    b[20] = 3
+    assert !valid_wave(b)
+    b[20] = 1
+    b[40] = 0
+    assert !valid_wave(b)
+    assert !valid_wave([1,2,3])
+    assert resolve_for(local_policy(), "http://127.0.0.1:18080/test", "ding.wav", .Audio).is_none()
+    assert authorize(local_policy(), "bloodzen://fixture/test.avi").is_err()
+}
+
+test "AVI frame decoding, cancellation, clock, pause and restart" {
+    let bytes = sample_avi()
+    let doc = tree("<video controls></video>")?
+    assert attach_media(mut doc, 3, bytes, .Video) { false }
+    assert doc.images.len() == 20 && doc.images[0].pixels[20*96] == 0xf8ba4e
+    assert doc.images[19].pixels[20*96] != 0xf8ba4e
+    toggle_video(mut doc.clips[0], 1)
+    assert !video_tick(mut doc, 100000000)
+    assert video_tick(mut doc, 200000001) && doc.clips[0].frame == 2
+    toggle_video(mut doc.clips[0], 200000001)
+    assert !video_tick(mut doc, 300000001)
+    toggle_video(mut doc.clips[0], 300000001)
+    assert video_tick(mut doc, 3000000000) && doc.clips[0].frame == 19
+    toggle_video(mut doc.clips[0], 3000000001)
+    assert doc.clips[0].frame == 0
+    let cancelled = read_avi(bytes) { true }
+    assert cancelled.is_none()
+    bytes[188] = 1
+    let compressed = read_avi(bytes) { false }
+    assert compressed.is_none()
+}

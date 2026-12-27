@@ -1,0 +1,10 @@
+body { margin: 0; background: #f7f3ea; color: #253e41; font-size: 16px }
+.intro { padding: 18px; background-color: #143f43; color: white }
+.label { color: #f6c379; font-size: 13px; font-weight: bold }
+h1 { margin: 4px; font-size: 32px }
+p { margin: 4px }
+.prints { margin: 16px }
+img { width: 50% }
+.caption { margin: 16px; font-size: 14px; color: #5d4948 }
+.note { margin: 16px; padding: 14px; background: white; border: 1px solid #d4dcd8 }
+a { color: #8c3c30; font-weight: bold }

@@ -1,0 +1,238 @@
+namespace bloodzen
+
+priv fn tree(input: str) -> Document fails { EngineLimit } {
+    parse_html("bloodzen://fixture/test.html", std.bytes.of_str(input)) { false }?
+}
+
+test "full HTML resource, raw text, recovery and stable tree" {
+    let huge = "<!DOCTYPE html><!--"
+    for _i in 0..900 { huge.push("0123456789") }
+    huge.push("--><TITLE>Café &amp; &#x1F30D;</title><script>if (a < b) '<p>hidden'</script><P Id=x>T&#233;st<br>ok<p>two<!--")
+    let doc = tree(huge)?
+    assert doc.title == "Café & 🌍"
+    assert doc.nodes[2].children.len() == 2
+    let p = doc.nodes[2].children[0]
+    assert attr(doc.nodes[p].attrs, "id") == "x"
+    assert doc.nodes[p + 1].text == "Tést"
+    assert doc.nodes[p + 2].tag == "br" && doc.nodes[p + 3].parent == p
+    for i in 0..doc.nodes.len() {
+        for child in doc.nodes[i].children { assert child > i && doc.nodes[child].parent == i }
+    }
+    assert decode_refs("&#0;&#xD800;&unknown;") == "��&unknown;"
+}
+
+test "inactive content cannot change the document title or styles" {
+    for tag in ["template", "object"] {
+        let doc = tree("<body><$tag><div><title>Hidden</title><style>p{display:none}</style></div></$tag><p>Visible</p>")?
+        let styles = compute_styles(doc) { false }?
+        let p = doc.nodes[2].children[1]
+        assert !styles[p].hidden
+        assert doc.title.is_empty()
+    }
+}
+
+test "template content stays inside its container" {
+    let doc = tree("<body><p>Before<template><body style='display:none'><div>Hidden</div></template>After</p>")?
+    let styles = compute_styles(doc) { false }?
+    assert !styles[2].hidden
+    assert doc.nodes[2].children.len() == 1
+}
+
+test "child and descendant selectors distinguish depth and try earlier ancestors" {
+    let doc = tree("<style>main > p {color:red} main p{font-size:21px} main > div p{color:blue} #note{color:green} main > p, div + p{display:none}</style><main><p>direct</p><div><div><p>deep</p></div></div><p id=note>end</p></main>")?
+    let styles = compute_styles(doc) { false }?
+    let main = doc.nodes[2].children[0]
+    let direct = doc.nodes[main].children[0]
+    let outer = doc.nodes[main].children[1]
+    let inner = doc.nodes[outer].children[0]
+    let deep = doc.nodes[inner].children[0]
+    assert styles[direct].face.color == 255 && !styles[direct].hidden
+    assert styles[deep].face.color == 0xff0000 && styles[deep].face.size == 21
+    assert styles[doc.nodes[main].children[2]].face.color == 0x008000
+    assert parse_selector("main>div  p").is_some()
+    for invalid in [">p", "p >", "p >> a", "p + a", "a b c d e f g h i"] {
+        assert parse_selector(invalid).is_none()
+    }
+}
+
+test "selector specificity counts the entire chain without carrying classes into IDs" {
+    let doc = tree("<style>#n{color:green} .a.a.a.a.a.a.a.a > .a.a.a{color:red} html html p{display:none}</style><div class=a><p class=a id=n>note</p></div>")?
+    let styles = compute_styles(doc) { false }?
+    let p = doc.nodes[doc.nodes[2].children[0]].children[0]
+    assert styles[p].face.color == 0x008000 && !styles[p].hidden
+}
+
+test "bounded HTML nesting, attributes and cancellation" {
+    let nested = ""
+    let attrs = "<div"
+    for _i in 0..130 {
+        nested.push("<div>")
+        attrs.push(" x")
+    }
+    assert (try tree(nested)).is_err()
+    assert (try tree(attrs)).is_err()
+    let cancelled = try parse_html("a", [65]) { true }
+    assert cancelled.is_err()
+}
+
+test "CSS order, specificity, inheritance and inert elements" {
+    let doc = tree("<style>*{color:red} p { color: blue } .hot{color:#123} #id{color:green} .hot{color:#aaa} div p{display:none} script{display:block}</style><p id=id class='a hot' style='margin:2px;content:\";color:red;\"; /* ; */ font-size:22px'><strong>ok</strong></p><p class=hot>next</p><script>hidden</script>")?
+    let styles = compute_styles(doc) { false }?
+    let p = doc.nodes[2].children[0]
+    assert styles[p].face.color == 0x008000 && !styles[p].hidden
+    assert styles[p].margin.left == 2 && styles[p + 1].margin.left == 0
+    assert styles[p + 1].face.bold && styles[p + 1].face.size == 22
+    assert styles[p + 3].face.color == 0xaaaaaa
+    assert styles[p + 5].hidden
+    assert property("width", "9999999999999999px").is_none()
+}
+
+priv layer FixedMetrics: TextMetrics {
+    fn measure(_face: Face, text: str, _dpi: i32) -> Size {
+        Size { width: std.text.char_count(text).to_i32() * 8, height: 14 }
+    }
+}
+
+test "block geometry, wrapping, clipping, hidden content and scroll hit testing" {
+    provide { FixedMetrics } {
+        let doc = tree("<body style='margin:0'><div style='width:50%;padding:3px;border:2px solid #abc;background:red'>hi <a href='a.txt'>link here</a><i style='display:none'>ignored</i></div>")?
+        let styles = compute_styles(doc) { false }?
+        let wide = reflow(doc, styles, 200, 96, std.u64.MAX)?
+        let small = reflow(doc, styles, 80, 192, std.u64.MAX)?
+        assert wide.items.len() == 6 && wide.items[2].width == 110
+        assert wide.items[2].background == 255 && wide.items[2].edge == 0xccbbaa
+        assert wide.items[3].x == 5 && wide.items[4].x == 29
+        assert hit(wide, 0, 63, 8, 80) == wide.items[4].target && hit(wide, 0, 24, 8, 80) == 0
+        assert wide.height == 26 && small.height == 58
+        assert hit(small, 16, 12, 12, 60) == small.items[4].target && small.items[4].target != 0
+        assert hit(small, 16, 12, 12, 10) == 0
+        let narrow = reflow(doc, styles, 0, 96, std.u64.MAX)?
+        assert narrow.height > 0
+    }
+}
+
+test "links use the final document directory and never change loaders" {
+    let p = local_policy()
+    let base = "${origin(p)}/after/redirect.html"
+    let local = "bloodzen://fixture/a.html"
+    assert resolve_link(p, base, "next.html") == .Some("${origin(p)}/after/next.html")
+    assert resolve_link(p, base, "/next") == .Some("${origin(p)}/next")
+    assert resolve_link(p, local, "next.txt") == .Some("bloodzen://fixture/next.txt")
+    assert resolve_link(p, local, base).is_none() && resolve_link(p, base, local).is_none()
+    for href in ["", "../a.txt", "//host", "file:///secret", "javascript:x", "a%2fb", "https://example.com/", "a?b", "#fragment"] {
+        assert resolve_link(p, base, href).is_none() && resolve_link(p, local, href).is_none()
+    }
+}
+
+test "preparation expiry, cancellation, duplicate messages and replacement preserve history" {
+    let b = start()
+    let p = local_policy()
+    let url = "bloodzen://fixture/a.html"
+    begin(mut b.spaces[0].tabs[0], p, 4, url, .None)
+    let first = b.spaces[0].tabs[0].pending.deadline
+    start_preparing(mut b, 2, 4, first)
+    assert !b.spaces[0].tabs[0].pending.preparing
+    let loaded = std.perf.now_ns()
+    start_preparing(mut b, 2, 4, loaded)
+    start_preparing(mut b, 2, 4, loaded + 1)
+    assert b.spaces[0].tabs[0].pending.deadline == loaded + PREPARE_NS
+    stop(mut b.spaces[0].tabs[0], .Cancelled)
+    assert !accept_reply(mut b, sample(2, 4, url))
+    begin(mut b.spaces[0].tabs[0], p, 5, url, .None)
+    start_preparing(mut b, 2, 4, loaded)
+    assert !b.spaces[0].tabs[0].pending.preparing
+    start_preparing(mut b, 2, 5, loaded)
+    b.spaces[0].tabs[0].pending.deadline = 0
+    assert accept_reply(mut b, sample(2, 5, url))
+    assert b.spaces[0].tabs[0].history.len() == 1 && current(b.spaces[0].tabs[0]) == .Welcome
+}
+
+test "prepared sessions keep scroll and identity until successful replacement or closure" {
+    provide { FixedMetrics } {
+        let b = start()
+        let p = local_policy()
+        let url = "bloodzen://fixture/a.html"
+        let result = resource(url, "text/html", std.bytes.of_str("<title>Page</title><p style='height:500px'>data</p>"), 0)
+        let next = Session {}
+        if result is .Ok(r) {
+            let parsed = parse_resource(r) { false }?
+            next = style_document(move parsed) { false }?
+        }
+        let v = Viewport { width: 300, height: 100, logical_w: 300, logical_h: 100, dpi: 96 }
+        assert (try fit(mut next, v, SESSION_BYTES, std.u64.MAX)).is_err()
+        fit(mut next, v, 0, std.u64.MAX)?
+        begin(mut b.spaces[0].tabs[0], p, 1, url, .None)
+        start_preparing(mut b, 2, 1, std.perf.now_ns())
+        assert accept_reply(mut b, Completion { tab: 2, id: 1, result: move result, session: move next })
+        assert tab_title(b.spaces[0].tabs[0]) == "Page" && used_memory(b) > 0
+        scroll_to(mut b.spaces[0].tabs[0].session, 100, 9999)
+        let top = b.spaces[0].tabs[0].session.scroll
+        assert top > 0
+        revisit(mut b.spaces[0].tabs[0], p, 2, .Reload)
+        assert accept_reply(mut b, Completion { tab: 2, id: 2, result: .Err(.DocumentLimit) })
+        assert new_tab(mut b) == ""
+        assert !rendered(b.spaces[0].tabs[1]) && b.spaces[0].tabs[0].session.scroll == top
+        close_tab(mut b, 2)
+        assert used_memory(b) == 0
+    }
+}
+
+test "maximum nesting and long Unicode words make progress at narrow widths" {
+    provide { FixedMetrics } {
+        let s = ""
+        for _i in 0..127 { s.push("<div>") }
+        for _i in 0..1000 { s.push("🌍") }
+        let doc = tree(s)?
+        let styles = compute_styles(doc) { false }?
+        let f = reflow(doc, styles, 1, 96, std.u64.MAX)?
+        assert f.items[f.items.len() - 1].text.len() == 1952
+        assert (try reflow(doc, styles, 1, 96, 0)).is_err()
+    }
+}
+
+test "compound and grouped selectors honor order and reject unsupported syntax" {
+    let doc = tree("<style>div, p.blue.red {color:#123} .red{color:red} P.red.blue{color:#abc} p, div + p {display:none} #item {color:green} #item.blue{color:blue}</style><p class='red blue'>CSS</p><p id=item class=blue style='color:#abcdef; color:red!important'>override</p>")?
+    let styles = compute_styles(doc) { false }?
+    let id = doc.nodes[2].children[0]
+    assert styles[id].face.color == 0xccbbaa && !styles[id].hidden
+    assert styles[id + 2].face.color == 0xefcdab
+    assert parse_selector("div + p").is_none() && parse_selector(".").is_none()
+}
+
+test "CSS rules and matching budgets fail explicitly" {
+    let sheet = "<style>"
+    for _i in 0..1024 { sheet.push("p{color:red}") }
+    let over = tree("$sheet p{color:red}</style>")?
+    let rules = try compute_styles(over) { false }
+    assert rules.is_err()
+    sheet.push("</style>")
+    for _i in 0..270 { sheet.push("<p>ok") }
+    let excessive = tree(sheet)?
+    let work = try compute_styles(excessive) { false }
+    assert work.is_err()
+}
+
+test "inert markup and image alternatives produce only visible text" {
+    provide { FixedMetrics } {
+        let html = "<body onload='noop'><style>script {display:block} .gone{display:none}</style><script>if(a<b){'<p>bad'}</SCRIPT><iframe src='http://example.com'><a href=x>bad</a></iframe><div class=gone>bad</div><img src='remote' alt='safe &amp; local'><br><em>ok</em>"
+        let doc = tree(html)?
+        let styles = compute_styles(doc) { false }?
+        let f = reflow(doc, styles, 200, 96, std.u64.MAX)?
+        let words: Vec<str> = []
+        for item in f.items {
+            if !item.text.is_empty() { words.push(item.text.clone()) }
+            assert item.target == 0
+        }
+        assert std.text.join(words, " ") == "safe & local ok"
+    }
+}
+
+test "input limits and malformed Unicode markup terminate predictably" {
+    let doc = tree("﻿<html><p data='é' id=ü>香\r\n港<> <div title='unclosed")?
+    assert doc.nodes[3].tag == "p" && attr(doc.nodes[3].attrs, "id") == "ü"
+    assert doc.nodes[4].text == "香\n港"
+    let many = ""
+    for _i in 0..16384 { many.push("<br>") }
+    assert (try tree(many)).is_err()
+    assert (try tree("a\0b")).is_err()
+}

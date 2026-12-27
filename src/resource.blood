@@ -1,0 +1,77 @@
+namespace bloodzen
+
+priv struct Resource {
+    policy: ContentPolicy = ContentPolicy {}
+    cookie: str = ""
+    reusable_until: u64 = 0
+    url: str
+    media: str
+    encoding: str = "UTF-8"
+    bytes: Vec<u8>
+    status: u16
+    preview: str
+    truncated: bool
+}
+
+priv fn resource(url: str, media: str, move bytes: Vec<u8>, status: u16) -> Result<Resource, LoadError> {
+    if bytes.len() > MAX_BODY { return .Err(.TooLarge) }
+    if bytes.contains(0) { return .Err(.Encoding) }
+    let offset: u64 = if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { 3 } else { 0 }
+    let text = std.bytes.to_str(bytes[offset..]) catch { std.Malformed { .. } => { return .Err(.Encoding) } }
+    let truncated = text.len() > MAX_PREVIEW
+    let end = if truncated { text.floor_char_boundary(MAX_PREVIEW) } else { text.len() }
+    let preview = text[0..end].clone()
+    .Ok(Resource { url: url.clone(), media: media.clone(), bytes: move bytes, status, preview: move preview, truncated })
+}
+
+priv fn media_allowed(purpose: Purpose, media: str) -> bool {
+    match purpose {
+        .Page => media == "text/plain" || media == "text/html",
+        .Sheet => media == "text/css",
+        .Script => media == "text/javascript",
+        .Audio => media == "audio/wav",
+        .Video => media == "video/avi",
+        .Image => media == "image/png" || media == "image/jpeg",
+    }
+}
+
+priv fn received(req: Request, url: str, media: str, move bytes: Vec<u8>, status: u16) -> Result<Resource, LoadError> {
+    if !media_allowed(req.purpose, media) { return .Err(.Media) }
+    if bytes.len() > req.limit || bytes.len() > MAX_BODY { return .Err(.TooLarge) }
+    if req.purpose == .Image || req.purpose == .Audio || req.purpose == .Video {
+        return .Ok(Resource { url: url.clone(), media: media.clone(), bytes: move bytes,
+            encoding: "", status, preview: "", truncated: false })
+    }
+    resource(url, media, move bytes, status)
+}
+
+priv struct Request {
+    cookie: str = ""
+    data_only: bool = false
+    purpose: Purpose = Purpose.Page
+    limit: u64 = MAX_BODY
+    tab: u64
+    id: u64
+    url: str
+    deadline: u64
+}
+
+priv struct Completion {
+    tab: u64
+    id: u64
+    result: Result<Resource, LoadError>
+    session: Session = Session {}
+}
+
+priv enum WorkerEvent {
+    Data { tab: u64, id: u64, result: Result<Resource, LoadError> },
+    Preparing { tab: u64, id: u64, loaded: u64 },
+    Finished { reply: Completion }
+}
+
+priv fn interrupted(req: Request, live: std.sync.Mutex<Vec<u64>>) -> Option<LoadError> {
+    if std.perf.now_ns() >= req.deadline { return .Some(.Timeout) }
+    let active = live.with { mut ids => ids.contains(req.id) }
+    if !active { return .Some(.Cancelled) }
+    .None
+}

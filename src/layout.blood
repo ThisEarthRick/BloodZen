@@ -1,0 +1,234 @@
+namespace bloodzen
+
+@derive(Copy)
+priv struct Line {
+    left: i32 = 0
+    width: i32
+    x: i32 = 0
+    y: i32 = 0
+    height: i32 = 0
+    space: bool = false
+}
+
+priv fn flush_line(mut line: Line) fails { EngineLimit } {
+    line.y += line.height
+    if line.y > 4000000 { fail EngineLimit {} }
+    line.x = 0
+    line.height = 0
+    line.space = false
+}
+
+priv fn run_text(mut f: Frame, mut line: Line, node: u64, target: u64, style: Style, s: str, deadline: u64) needs { TextMetrics } fails { EngineLimit } {
+    let i: u64 = 0
+    while i < s.len() {
+        if html_space(s.byte(i)) {
+            line.space = true
+            i += 1
+            continue
+        }
+        if std.perf.now_ns() >= deadline { fail EngineLimit {} }
+        let start = i
+        while i < s.len() && !html_space(s.byte(i)) { i += 1 }
+        // A long unbreakable word overflows horizontally. Split only at safe
+        // scalar boundaries for the native text length limit.
+        let at = start
+        while at < i {
+            let end = s.floor_char_boundary(std.num.min(i, at + 2048))
+            let word = s[at..end].clone()
+            let size = TextMetrics.measure(style.face, word, f.dpi)
+            if size.height <= 0 || size.width < 0 || size.width > 1000000 { fail EngineLimit {} }
+            let gap: i32 = 0
+            if line.space && line.x > 0 {
+                let space = TextMetrics.measure(style.face, " ", f.dpi)
+                if space.height <= 0 { fail EngineLimit {} }
+                gap = space.width
+            }
+            if line.space && line.x > 0 && line.x + gap + size.width > line.width {
+                flush_line(mut line)?
+                gap = 0
+            }
+            line.space = false
+            line.x += gap
+            let h = if style.face.line > 0 { style.face.line } else { size.height + 2 }
+            line.height = std.num.max(line.height, h)
+            // A collapsed space between two words in the same target is clickable too.
+            let same_target = target != 0 && !f.items.is_empty() && f.items[f.items.len() - 1].target == target
+            let x = if style.face.rtl { line.left + line.width - line.x - size.width } else { line.left + line.x }
+            add_fragment(mut f, Fragment { node, target, leading_gap: if same_target { gap } else { 0 }, x, y: line.y,
+                width: size.width, height: size.height, text: move word, face: style.face, background: style.background })?
+            line.x += size.width
+            at = end
+        }
+    }
+}
+
+priv fn place_image(doc: Document, id: u64, target: u64, style: Style, mut f: Frame, mut line: Line) fails { EngineLimit } {
+    let image = doc.nodes[id].image
+    let size = doc.images[image - 1].size
+    let width = if style.block && style.width >= 0 { line.width }
+        else if style.percent { line.width * style.width / 100 }
+        else if style.width >= 0 { style.width }
+        else if style.height >= 0 { style.height * size.width / size.height }
+        else { std.num.min(size.width, line.width) }
+    let height = if style.height >= 0 { style.height } else { width * size.height / size.width }
+    if width == 0 || height == 0 { return }
+    if width > 4096 || height > 4096 { fail EngineLimit {} }
+    if line.x > 0 && line.x + width > line.width { flush_line(mut line)? }
+    add_fragment(mut f, Fragment { node: id, image, target, x: line.left + line.x, y: line.y, width, height })?
+    line.x += width
+    line.height = std.num.max(line.height, height)
+    line.space = false
+}
+
+// Equal tracks, row-major placement. Each item has its own line cursor.
+priv fn flow_tracks(doc: Document, styles: Vec<Style>, id: u64, target: u64,
+    mut f: Frame, mut inner: Line, deadline: u64) needs { TextMetrics } fails { EngineLimit } {
+    let children: Vec<u64> = []
+    for child in doc.nodes[id].children {
+        if styles[child].hidden { continue }
+        if doc.nodes[child].tag == "#text" && doc.nodes[child].text.trim().is_empty() { continue }
+        children.push(child)
+    }
+    if children.is_empty() { return }
+    let columns = if styles[id].flex { children.len().to_i32() } else { styles[id].columns }
+    let gap = styles[id].gap
+    let available = std.num.max(0, inner.width - gap * (columns - 1))
+    let top = inner.y
+    for i in 0..children.len() {
+        let col = i.to_i32() % columns
+        if i > 0 && col == 0 { top = inner.y + gap }
+        let offset = col * available / columns
+        let width = (col + 1) * available / columns - offset
+        let cell = Line { left: inner.left + offset + col * gap, width, y: top }
+        flow(doc, styles, children[i], target, i + 1, mut f, mut cell, deadline)?
+        flush_line(mut cell)?
+        inner.y = std.num.max(inner.y, cell.y)
+    }
+}
+
+priv fn flow(doc: Document, styles: Vec<Style>, id: u64, inherited_target: u64, ordinal: u64,
+    mut f: Frame, mut line: Line, deadline: u64) needs { TextMetrics } fails { EngineLimit } {
+    let .Some(style) = styles.get_view(id) else { fail EngineLimit {} }
+    if style.hidden { return }
+    if std.perf.now_ns() >= deadline { fail EngineLimit {} }
+    let tag = doc.nodes[id].tag.clone()
+    if tag == "#text" {
+        let parent = doc.nodes[id].parent
+        let text_style = Style { face: style.face }
+        if !styles[parent].block { text_style.background = styles[parent].background }
+        run_text(mut f, mut line, id, inherited_target, text_style, doc.nodes[id].text, deadline)?
+        return
+    }
+    if tag == "br" {
+        if line.height == 0 { line.height = style.face.size + 2 }
+        flush_line(mut line)?
+        return
+    }
+    let parent_id = doc.nodes[id].parent
+    let summary = tag == "summary" && doc.nodes[parent_id].summary == id
+    let control = doc.nodes[id].control
+    let target = if summary { parent_id }
+        else if control != 0 { if doc.nodes[control].disabled || styles[control].hidden { 0 } else { control } }
+        else if tag == "a" && !attr(doc.nodes[id].attrs, "href").is_empty() { id }
+        else if doc.nodes[id].clickable { id }
+        else { inherited_target }
+    let inner = line
+    let index = f.items.len()
+    let before = f.height
+    if style.block {
+        flush_line(mut line)?
+        let horizontal = 2 * style.border + style.padding.left + style.padding.right
+        let extra = if style.border_box { horizontal } else { 0 }
+        let requested = if style.percent { line.width * style.width / 100 }
+            else if style.width >= 0 { style.width }
+            else { line.width - style.margin.left - style.margin.right - horizontal + extra }
+        let width = std.num.max(0, std.num.max(style.minimum, std.num.min(style.maximum, requested)) - extra)
+        let x = line.left + style.margin.left + (if style.relative { style.left } else { 0 })
+        let y = line.y + style.margin.top + (if style.relative { style.top } else { 0 })
+        add_fragment(mut f, Fragment { node: id, target, x, y, width: width + horizontal, height: 0,
+            background: style.background, border: style.border, edge: style.edge })?
+        inner = Line { left: x + style.border + style.padding.left, y: y + style.border + style.padding.top, width }
+    }
+    if summary {
+        let marker = if doc.nodes[parent_id].expanded { "▼ " } else { "▶ " }
+        run_text(mut f, mut inner, id, target, style, marker, deadline)?
+    }
+    if tag == "details" {
+        let label = doc.nodes[id].summary
+        if label == 0 {
+            let caption = if doc.nodes[id].expanded { "▼ Details" } else { "▶ Details" }
+            run_text(mut f, mut inner, id, id, style, caption, deadline)?
+            flush_line(mut inner)?
+        } else {
+            flow(doc, styles, label, id, 0, mut f, mut inner, deadline)?
+        }
+    }
+    if tag == "li" {
+        let marker = if doc.nodes[doc.nodes[id].parent].tag == "ol" { "$ordinal. " } else { "• " }
+        run_text(mut f, mut inner, id, target, style, marker, deadline)?
+    }
+    if tag == "audio" && doc.nodes[id].media != 0 {
+        run_text(mut f, mut inner, id, target, style, "▶ Play audio", deadline)?
+    } else if doc.nodes[id].checkbox || doc.nodes[id].radio {
+        let mark = if doc.nodes[id].radio { if doc.nodes[id].checked { "●" } else { "○" } }
+            else if doc.nodes[id].checked { "☑" } else { "☐" }
+        let box = Style { face: style.face }
+        if doc.nodes[id].disabled { box.face.color = 0x808080 }
+        run_text(mut f, mut inner, id, target, box, mark, deadline)?
+    } else if doc.nodes[id].image != 0 {
+        place_image(doc, id, target, style, mut f, mut inner)?
+    } else if tag == "img" {
+        run_text(mut f, mut inner, id, target, style, attr(doc.nodes[id].attrs, "alt"), deadline)?
+    }
+    let number: u64 = 0
+    let previous_margin: i32 = 0
+    let tracks = (style.grid || style.flex) && tag != "details"
+    if tracks { flow_tracks(doc, styles, id, target, mut f, mut inner, deadline)? }
+    for child in doc.nodes[id].children {
+        if tracks || doc.nodes[id].media != 0 || (tag == "canvas" && doc.nodes[id].image != 0) { break }
+        if tag == "details" {
+            if !doc.nodes[id].expanded { break }
+            if child == doc.nodes[id].summary { continue }
+        }
+        if doc.nodes[child].tag == "li" { number += 1 }
+        if styles[child].hidden { continue }
+        if styles[child].block {
+            if inner.height == 0 { inner.y -= std.num.min(previous_margin, styles[child].margin.top) }
+            previous_margin = styles[child].margin.bottom
+        } else if doc.nodes[child].tag != "#text" || !doc.nodes[child].text.trim().is_empty() {
+            previous_margin = 0
+        }
+        flow(doc, styles, child, target, number, mut f, mut inner, deadline)?
+    }
+    if style.block {
+        flush_line(mut inner)?
+        let top = f.items[index].y
+        let content = if style.height >= 0 { style.height } else { inner.y - top - style.border - style.padding.top }
+        let vertical = 2 * style.border + style.padding.top + style.padding.bottom
+        let height = if style.height >= 0 && style.border_box { std.num.max(vertical, content) } else { content + vertical }
+        f.items[index].height = height
+        if style.clip {
+            let left = f.items[index].x + style.border
+            let right = f.items[index].x + f.items[index].width - style.border
+            for i in index + 1..f.items.len() {
+                let old = f.items[i].clip
+                f.items[i].clip = ClipBox { left: std.num.max(old.left, left), right: std.num.min(old.right, right),
+                    top: std.num.max(old.top, top + style.border), bottom: std.num.min(old.bottom, top + height - style.border) }
+            }
+            f.height = before
+        }
+        line.y = top + height + style.margin.bottom - (if style.relative { style.top } else { 0 })
+        if line.y > 4000000 { fail EngineLimit {} }
+        f.height = std.num.max(f.height, std.num.max(line.y, top + height))
+    } else { line = inner }
+}
+
+priv fn reflow(doc: Document, styles: Vec<Style>, width: i32, dpi: i32, deadline: u64) -> Frame needs { TextMetrics } fails { EngineLimit } {
+    if width < 0 || width > 16384 || dpi < 48 || dpi > 768 || styles.len() != doc.nodes.len() || styles.is_empty() { fail EngineLimit {} }
+    let frame = Frame { width, dpi }
+    let line = Line { width }
+    flow(doc, styles, 0, 0, 0, mut frame, mut line, deadline)?
+    flush_line(mut line)?
+    frame.height = std.num.max(frame.height, line.y)
+    frame
+}

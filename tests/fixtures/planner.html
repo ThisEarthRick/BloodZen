@@ -1,0 +1,84 @@
+<!doctype html>
+<html>
+<head>
+<title>Trail planner</title>
+<style>
+body { margin:0; color:#193e39; background:#f2f1e8 }
+header { background:#163e40; color:white; padding:20px 24px }
+h1 { margin:0 0 6px; font-size:28px; line-height:36px }
+header p { margin:0; line-height:20px; color:#ffe2ac }
+main { margin:20px; max-width:1000px }
+.cards { display:grid; grid-template-columns:1fr 1fr; gap:16px }
+section { padding:16px; background:white; border:1px solid #c5d5ce }
+h2 { font-size:20px; margin:0 0 10px }
+label { display:block; padding:6px 0 }
+input:checked { color:green }
+button { padding:10px 14px; background:#145c50; color:white; font-weight:bold }
+.actions { display:flex; gap:10px; margin:14px 0 0 }
+#clear { color:#17453b; background:#e2ede6 }
+.readout { font-family:monospace; color:#934020; margin:16px 0 }
+.ready { color:green; font-weight:bold }
+a { color:#904425 }
+@media (max-width: 580px) {
+.cards { grid-template-columns:1fr }
+main { margin:10px }
+.actions { display:grid; grid-template-columns:1fr }
+}
+</style>
+</head>
+<body>
+<header><h1>Trail planner</h1><p id="weather">Local trail report unavailable</p></header>
+<main>
+<form>
+<div class="cards">
+<section>
+<h2>Choose a route</h2>
+<label><input type="radio" name="route" id="shore" checked> Lakeshore · 3 km</label>
+<label><input type="radio" name="route" id="ridge"> Ridge · 7 km</label>
+<label><input type="checkbox" id="pier"> Add the pier · 1 km</label>
+</section>
+<section>
+<h2>Walking time</h2>
+<p id="estimate" class="readout">Open with trusted scripts for live estimates.</p>
+<canvas id="distance" width="240" height="10"></canvas>
+<p id="saved">No plan selected</p>
+<div class="actions"><button type="button" id="save">Choose plan</button><button type="reset" id="clear">Reset</button></div>
+</section>
+</div>
+</form>
+<p><a href="route.html">Read the route notes</a></p>
+</main>
+<script type="module">
+import { minutes } from './walk.js';
+const ridge = document.querySelector('#ridge');
+const pier = document.getElementById('pier');
+const saved = document.getElementById('saved');
+const estimate = document.getElementById('estimate');
+const bar = document.getElementById('distance').getContext('2d');
+function update() {
+    let km = 3;
+    if (ridge.checked) { km = 7; }
+    if (pier.checked) { km = km + 1; }
+    estimate.textContent = km + ' km / ' + minutes(km) + ' minutes';
+    bar.fillStyle = '#dcebe2';
+    bar.fillRect(0, 0, 240, 10);
+    bar.fillStyle = '#145c50';
+    bar.fillRect(0, 0, km * 30, 10);
+    saved.textContent = 'Select a plan below';
+    saved.className = 'readout';
+}
+document.body.addEventListener('change', update);
+document.getElementById('save').addEventListener('click', () => {
+    sessionStorage.setItem('plan', estimate.textContent);
+    saved.textContent = 'Selected: ' + sessionStorage.getItem('plan');
+    saved.className = 'ready';
+});
+document.body.addEventListener('reset', () => { setTimeout(update, 0); });
+const report = new URL('./report.txt', document.URL);
+fetch(new Request(report)).then(response => response.text()).then(text => {
+    document.getElementById('weather').textContent = text;
+});
+update();
+</script>
+</body>
+</html>

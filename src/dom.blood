@@ -1,0 +1,98 @@
+namespace bloodzen
+
+@derive(Copy, Eq)
+priv enum Markup { Html, Svg, Math }
+
+// Stable node IDs are indices. Parents always precede their children.
+priv struct Node {
+    markup: Markup = Markup.Html
+    detached: bool = false
+    clickable: bool = false
+    inert: bool = false
+    expanded: bool = false
+    checkbox: bool = false
+    radio: bool = false
+    form: u64 = 0
+    control: u64 = 0
+    group: str = ""
+    checked: bool = false
+    disabled: bool = false
+    summary: u64 = 0
+    image: u64 = 0
+    media: u64 = 0
+    fill: u32 = 0
+    tag: str
+    parent: u64
+    attrs: Vec<Attribute> = []
+    children: Vec<u64> = []
+    text: str = ""
+}
+
+priv struct Document {
+    policy: ContentPolicy = ContentPolicy {}
+    clips: Vec<Clip> = []
+    images: Vec<Raster> = []
+    sheets: u64 = 0
+    skipped: u64 = 0
+    url: str
+    title: str = ""
+    nodes: Vec<Node> = []
+    storage: u64 = 0
+    responsive: bool = false
+}
+
+priv fn attach(mut doc: Document, move node: Node) -> u64 fails { EngineLimit } {
+    let id = doc.nodes.len()
+    if id >= 16384 || (id != 0 && node.parent >= id) { fail EngineLimit {} }
+    doc.storage += 512 + node.tag.len() + node.text.len()
+    for pair in node.attrs { doc.storage += 128 + pair.name.len() + pair.value.len() }
+    if doc.storage > 8388608 { fail EngineLimit {} }
+    if id != 0 {
+        node.markup = doc.nodes[node.parent].markup
+        if node.markup == .Html {
+            if node.tag == "svg" { node.markup = .Svg }
+            if node.tag == "math" { node.markup = .Math }
+        }
+        if node.tag == "details" { node.expanded = has_attr(node.attrs, "open") }
+        node.form = if node.tag == "form" { id } else { doc.nodes[node.parent].form }
+        if node.tag == "input" || node.tag == "button" {
+            let kind = std.text.ascii_lower_str(attr(node.attrs, "type"))
+            node.checkbox = node.tag == "input" && kind == "checkbox"
+            node.radio = node.tag == "input" && kind == "radio"
+            if node.radio {
+                node.group = attr(node.attrs, "name")
+                if node.group.len() > 128 { fail EngineLimit {} }
+            }
+            node.checked = has_attr(node.attrs, "checked")
+            node.disabled = has_attr(node.attrs, "disabled")
+            if node.checkbox || node.radio || node.tag == "button" { node.control = id }
+        }
+        if node.tag == "summary" && doc.nodes[node.parent].tag == "details" && doc.nodes[node.parent].summary == 0 {
+            doc.nodes[node.parent].summary = id
+        }
+        node.inert = doc.nodes[node.parent].inert || node.markup != .Html || node.tag == "template" ||
+            node.tag == "object" || node.tag == "iframe" || node.tag == "noscript" || node.tag == "textarea"
+        if !node.detached { doc.nodes[node.parent].children.push(id) }
+    }
+    doc.nodes.push(move node)
+    id
+}
+
+priv fn hidden_tag(tag: str) -> bool {
+    tag == "head" || tag == "style" || tag == "script" || tag == "title" || tag == "meta" ||
+        tag == "link" || tag == "base" || tag == "iframe" || tag == "object" || tag == "template"
+}
+
+priv fn heading_level(tag: str) -> i32 {
+    if tag.len() == 2 && tag.byte(0) == 104 && tag.byte(1) >= 49 && tag.byte(1) <= 54 {
+        return tag.byte(1).to_i32() - 48
+    }
+    0
+}
+
+priv fn block_tag(tag: str) -> bool {
+    if tag == "header" || tag == "footer" || tag == "main" || tag == "section" || tag == "article" ||
+        tag == "aside" || tag == "nav" || tag == "details" || tag == "summary" { return true }
+    tag == "html" || tag == "body" || tag == "form" || tag == "div" || tag == "p" || tag == "ul" ||
+        tag == "ol" || tag == "li" || heading_level(tag) != 0
+}

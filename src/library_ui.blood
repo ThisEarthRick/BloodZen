@@ -1,0 +1,97 @@
+namespace bloodzen
+
+priv fn panel_url(b: Browser, row: i64) -> str {
+    if row < 0 { return "" }
+    let i = row.to_u64()
+    if b.panel == .Bookmarks && i < b.library.bookmarks.len() { return b.library.bookmarks[i].clone() }
+    let count = b.library.visits.len()
+    if b.panel == .History && i < count { return b.library.visits[count - 1 - i].clone() }
+    ""
+}
+
+priv fn library_rows(w: u64, b: Browser, list: u64) -> bool needs { Win32 } {
+    let settings = b.panel == .Settings
+    if !set_text(Win32.child(w, NEW_TAB), if settings { "Toggle" } else { "Open" }) ||
+        !set_text(Win32.child(w, CLOSE), if settings { "Done" } else { "Remove" }) { return false }
+    if settings {
+        let restore = if b.library.restore { "On" } else { "Off" }
+        let remember = if b.library.remember { "On" } else { "Off" }
+        if !add_row(list, "Restore session: $restore") || !add_row(list, "Record history: $remember") { return false }
+    } else {
+        let count = if b.panel == .History { b.library.visits.len() } else { b.library.bookmarks.len() }
+        if count == 0 && !add_row(list, if b.panel == .History { "No recent pages" } else { "No bookmarks" }) { return false }
+        for i in 0..count {
+            if !add_row(list, panel_url(b, i.to_i64())) { return false }
+        }
+    }
+    let _first = Win32.send(list, 0x186, 0, 0)
+    Win32.send(Win32.child(w, SPACES), 0x186, space_index(b), 0) >= 0
+}
+
+priv fn library_action(mut b: Browser, id: i32, row: i64) -> str {
+    let i = space_index(b)
+    let j = tab_index(b.spaces[i])
+    if id == STAR {
+        let url = address(current(b.spaces[i].tabs[j]))
+        return toggle_bookmark(mut b.library, url)
+    }
+    if id == SHOW_TABS || (id == CLOSE && b.panel == .Settings) {
+        b.panel = .Tabs
+        return ""
+    }
+    if id == SHOW_BOOKMARKS {
+        b.panel = .Bookmarks
+        return "Bookmarks | Enter opens the selected address. Delete removes it."
+    }
+    if id == SHOW_HISTORY {
+        b.panel = .History
+        return "History | Recent pages first. Enter to open, Delete to remove."
+    }
+    if id == SETTINGS {
+        b.panel = .Settings
+        return "Settings | Select a preference and press Enter to change it."
+    }
+    if b.panel == .Settings {
+        if row == 0 { b.library.restore = !b.library.restore }
+        if row == 1 { b.library.remember = !b.library.remember }
+        return "Preferences apply on clean exit. Existing history is kept."
+    }
+    let url = panel_url(b, row)
+    if url.is_empty() { return "Select an entry first." }
+    if id == CLOSE {
+        if b.panel == .Bookmarks {
+            let _removed = b.library.bookmarks.try_remove(row.to_u64())
+        } else {
+            let index = b.library.visits.len() - 1 - row.to_u64()
+            let _removed = b.library.visits.try_remove(index)
+        }
+        return "Entry removed."
+    }
+    b.panel = .Tabs
+    begin(mut b.spaces[i].tabs[j], b.policy, b.serial, url, .None)
+    if b.spaces[i].tabs[j].pending.id == 0 && b.spaces[i].tabs[j].error.is_empty() {
+        record_visit(mut b.library, url)
+    }
+    ""
+}
+
+priv fn shortcut(w: u64, b: Browser, msg: Message) -> i32 needs { Win32 } {
+    if msg.kind != 0x100 { return 0 }
+    if msg.key == 116 { return RELOAD }
+    if b.panel != .Tabs {
+        if msg.key == 27 { return SHOW_TABS }
+        if msg.window == Win32.child(w, TABS) {
+            if msg.key == 13 { return NEW_TAB }
+            if msg.key == 46 && b.panel != .Settings { return CLOSE }
+        }
+    }
+    if Win32.key(17) < 0 {
+        if msg.key == 68 { return STAR }
+        if msg.key == 66 { return SHOW_BOOKMARKS }
+        if msg.key == 72 { return SHOW_HISTORY }
+        if msg.key == 188 { return SETTINGS }
+        if msg.key == 84 { return OPEN }
+        if msg.key == 87 && b.panel == .Tabs { return CLOSE }
+    }
+    0
+}

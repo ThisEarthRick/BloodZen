@@ -1,0 +1,61 @@
+namespace bloodzen
+
+priv const CANVAS: i32 = 20
+
+priv fn discard(obj: u64) needs { Win32 } {
+    if obj != 0 { let _deleted = Win32.delete(obj) }
+}
+
+priv fn restore(dc: u64, old: u64) needs { Win32 } {
+    let _restored = Win32.select(dc, old)
+}
+
+priv fn rectangle(dc: u64, r: Rect, color: u32) -> bool needs { Win32 } {
+    let brush = Win32.brush(color)
+    if brush == 0 { return false }
+    defer discard(brush)
+    Win32.fill(dc, r, brush) != 0
+}
+
+// Use the identical selected font for both operations. Windows counts UTF-16 units.
+priv fn native_run(dc: u64, dpi: i32, face: Face, s: str, paint: bool, x: i32, y: i32) -> Size needs { Win32 } {
+    let font = Win32.font(-pixels(face.size, dpi), 0, 0, 0, if face.bold { 700 } else { 400 },
+        if face.italic { 1 } else { 0 }, if face.underline { 1 } else { 0 }, 0, 1, 0, 0, 4, 0,
+        std.sys.utf8_to_utf16_nul(if face.family == 1 { "Consolas" } else if face.family == 2 { "Times New Roman" } else { "Segoe UI" }))
+    if font == 0 { return Size {} }
+    defer discard(font)
+    let old = Win32.select(dc, font)
+    if old == 0 { return Size {} }
+    defer restore(dc, old)
+    let data = std.sys.utf8_to_utf16_nul(s)
+    let n = (data.len() - 1).to_i32()
+    let out = Size {}
+    if Win32.extent(dc, data, n, mut out) == 0 { return Size {} }
+    if paint && (Win32.ink(dc, face.color) == std.u32.MAX || Win32.draw(dc, x, y, data, n) == 0) { return Size {} }
+    out
+}
+
+priv fn present(child: u64, bitmap: u64) needs { Win32 } {
+    // STM_SETIMAGE returns a handle, not a signed success code.
+    let old = Win32.image(child, 0x172, 0, bitmap)
+    discard(old)
+    if bitmap != 0 && Win32.image(child, 0x173, 0, 0) != bitmap { discard(bitmap) }
+}
+
+priv fn free_context(dc: u64) needs { Win32 } {
+    if dc != 0 { let _freed = Win32.free_dc(dc) }
+}
+
+priv fn measuring_context() -> u64 needs { Win32 } { Win32.memory(0) }
+
+priv layer GdiMetrics: TextMetrics needs { Win32 } {
+    let dc: u64 = measuring_context()
+    defer free_context(dc)
+    fn measure(face: Face, text: str, dpi: i32) -> Size {
+        let measured = native_run(dc, dpi, face, text, false, 0, 0)
+        Size {
+            width: ((measured.width.to_i64() * 96 + dpi.to_i64() - 1) / dpi.to_i64()).to_i32(),
+            height: (measured.height * 96 + dpi - 1) / dpi,
+        }
+    }
+}

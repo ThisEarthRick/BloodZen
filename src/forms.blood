@@ -1,0 +1,62 @@
+namespace bloodzen
+
+priv fn same_group(a: Node, b: Node) -> bool {
+    a.radio && b.radio && a.form == b.form && !a.group.is_empty() && a.group == b.group
+}
+
+// Limit the number of associations per page, including disabled controls.
+priv fn connect_controls(mut doc: Document) fails { EngineLimit } {
+    let controls: Vec<u64> = []
+    let labels: Vec<u64> = []
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].inert { continue }
+        if doc.nodes[i].tag == "label" { labels.push(i) }
+        if doc.nodes[i].control != 0 {
+            if doc.nodes[i].radio && doc.nodes[i].checked {
+                for previous in controls {
+                    if same_group(doc.nodes[i], doc.nodes[previous]) { doc.nodes[previous].checked = false }
+                }
+            }
+            controls.push(i)
+        }
+        if controls.len() > 256 || labels.len() > 256 { fail EngineLimit {} }
+    }
+    for label in labels {
+        if has_attr(doc.nodes[label].attrs, "for") {
+            let key = attr(doc.nodes[label].attrs, "for")
+            if key.is_empty() { continue }
+            for id in controls {
+                if attr(doc.nodes[id].attrs, "id") == key {
+                    doc.nodes[label].control = id
+                    break
+                }
+            }
+        } else {
+            for child in doc.nodes[label].children {
+                if doc.nodes[child].control != 0 {
+                    doc.nodes[label].control = doc.nodes[child].control
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn set_checked(mut doc: Document, id: u64, checked: bool) {
+    if checked && doc.nodes[id].radio && !doc.nodes[id].group.is_empty() {
+        for i in 0..doc.nodes.len() {
+            if same_group(doc.nodes[id], doc.nodes[i]) { doc.nodes[i].checked = false }
+        }
+    }
+    doc.nodes[id].checked = checked
+}
+
+priv fn reset_form(mut doc: Document, form: u64) {
+    if form == 0 { return }
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].form == form && (doc.nodes[i].checkbox || doc.nodes[i].radio) {
+            let initial = has_attr(doc.nodes[i].attrs, "checked")
+            set_checked(mut doc, i, initial)
+        }
+    }
+}

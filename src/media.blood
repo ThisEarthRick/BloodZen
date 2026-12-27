@@ -1,0 +1,114 @@
+namespace bloodzen
+
+priv struct Clip {
+    wav: Vec<u8> = []
+    frames: u64 = 0
+    period: u64 = 0
+    frame: u64 = 0
+    next: u64 = 0
+}
+
+priv fn little16(b: [u8], i: u64) -> u64 { b[i].to_u64() + b[i + 1].to_u64() * 256 }
+priv fn little32(b: [u8], i: u64) -> u64 { little16(b, i) + little16(b, i + 2) * 65536 }
+
+priv fn fourcc(b: [u8], i: u64, s: str) -> bool {
+    if i + 4 > b.len() { return false }
+    for j in 0..4 {
+        if b[i + j] != s.byte(j) { return false }
+    }
+    true
+}
+
+// Canonical PCM header only. No extension chunks, external codecs or playlists.
+priv fn valid_wave(b: [u8]) -> bool {
+    if b.len() <= 44 || !fourcc(b, 0, "RIFF") || little32(b, 4) != b.len() - 8 ||
+        !fourcc(b, 8, "WAVE") || !fourcc(b, 12, "fmt ") || little32(b, 16) != 16 ||
+        little16(b, 20) != 1 || !fourcc(b, 36, "data") || little32(b, 40) != b.len() - 44 { return false }
+    let channels = little16(b, 22)
+    let rate = little32(b, 24)
+    let bits = little16(b, 34)
+    if (channels != 1 && channels != 2) || rate < 8000 || rate > 48000 || (bits != 8 && bits != 16) { return false }
+    let block = channels * (bits / 8)
+    little16(b, 32) == block && little32(b, 28) == rate * block &&
+        (b.len() - 44) % block == 0 && b.len() - 44 <= 2 * rate * block
+}
+
+// Single video stream with a 40-byte BITMAPINFOHEADER and bottom-up BGR rows.
+// Restrict the container to hdrl, strl and movi in their canonical positions.
+priv fn read_avi(b: [u8], cancelled: () -> bool) -> Option<Vec<Raster>> {
+    if b.len() < 224 || b.len() > MAX_BODY || !fourcc(b, 0, "RIFF") || !fourcc(b, 8, "AVI ") ||
+        little32(b, 4) != b.len() - 8 || !fourcc(b, 12, "LIST") || little32(b, 16) != 192 ||
+        !fourcc(b, 20, "hdrl") || !fourcc(b, 24, "avih") || little32(b, 28) != 56 || little32(b, 56) != 1 ||
+        !fourcc(b, 88, "LIST") || little32(b, 92) != 116 || !fourcc(b, 96, "strl") ||
+        !fourcc(b, 100, "strh") || little32(b, 104) != 56 || !fourcc(b, 108, "vids") ||
+        !fourcc(b, 164, "strf") || little32(b, 168) != 40 || little32(b, 172) != 40 ||
+        little16(b, 184) != 1 || little16(b, 186) != 24 || little32(b, 188) != 0 ||
+        !fourcc(b, 212, "LIST") || little32(b, 216) != b.len() - 220 || !fourcc(b, 220, "movi") { return .None }
+    let w = little32(b, 64)
+    let h = little32(b, 68)
+    let size = bounded_size(w, h)?
+    let stride = (w * 3 + 3) / 4 * 4
+    let count = little32(b, 48)
+    let period = little32(b, 32)
+    if w != little32(b, 176) || h != little32(b, 180) || period < 33333 || period > 1000000 ||
+        count < 2 || count > 120 || little32(b, 140) != count || b.len() != 224 + count * (stride * h + 8) { return .None }
+    let frames: Vec<Raster> = []
+    let pos: u64 = 224
+    for _i in 0..count {
+        if cancelled() || !fourcc(b, pos, "00db") || little32(b, pos + 4) != stride * h { return .None }
+        pos += 8
+        let pixels = Vec.with_capacity<u32>(w * h)
+        for y in 0..h {
+            let row = pos + (h - y - 1) * stride
+            for x in 0..w {
+                let i = row + x * 3
+                pixels.push(b[i].to_u32() + b[i+1].to_u32() * 256 + b[i+2].to_u32() * 65536)
+            }
+        }
+        frames.push(Raster { size, pixels: move pixels })
+        pos += stride * h
+    }
+    .Some(move frames)
+}
+
+priv fn attach_media(mut doc: Document, id: u64, b: Vec<u8>, purpose: Purpose, cancelled: () -> bool) -> bool {
+    if purpose == .Audio {
+        if !valid_wave(b) { return false }
+        doc.clips.push(Clip { wav: b.clone() })
+        doc.storage += b.len() + 128
+    } else {
+        let .Some(frames) = read_avi(b, cancelled) else { return false }
+        doc.clips.push(Clip { frames: frames.len(), period: little32(b, 32) * 1000 })
+        let first = doc.images.len() + 1
+        doc.nodes[id].image = first
+        for frame in frames {
+            doc.storage += frame.pixels.len() * 4 + 64
+            doc.images.push(frame.clone())
+        }
+    }
+    let clip = doc.clips.len()
+    doc.nodes[id].media = clip
+    doc.nodes[id].control = id
+    true
+}
+
+priv fn toggle_video(mut clip: Clip, now: u64) {
+    if clip.next != 0 {
+        clip.next = 0
+        return
+    }
+    if clip.frame + 1 == clip.frames { clip.frame = 0 }
+    clip.next = now + clip.period
+}
+
+priv fn video_tick(mut doc: Document, now: u64) -> bool {
+    let changed = false
+    for clip in mut doc.clips {
+        if clip.next == 0 || now < clip.next { continue }
+        let advance = 1 + (now - clip.next) / clip.period
+        clip.frame = std.num.min(clip.frames - 1, clip.frame + advance)
+        clip.next = if clip.frame == clip.frames - 1 { 0 } else { clip.next + advance * clip.period }
+        changed = true
+    }
+    changed
+}

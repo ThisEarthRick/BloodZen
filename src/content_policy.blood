@@ -1,0 +1,61 @@
+namespace bloodzen
+
+// Each policy can only remove privileges. Even 'self' is subject to the
+// launch allowlist, the caller's resource type and the document's loader.
+@derive(Copy)
+priv struct ContentPolicy {
+    images: bool = true
+    media: bool = true
+    sheets: bool = true
+    styles: bool = true
+    scripts: bool = true
+    modules: bool = true
+    connect: bool = true
+}
+
+priv fn restrict_content(mut policy: ContentPolicy, value: str) {
+    let rules = std.text.ascii_lower_str(value.replace("\t", " ").replace("\n", " ").replace("\r", " ")).split(";")
+    let fallback = ""
+    for part in rules {
+        let rule = part.trim()
+        if rule == "default-src" || rule.starts_with("default-src ") {
+            fallback = rule.clone()
+            break
+        }
+    }
+    for kind in ["img-src", "media-src", "style-src", "script-src", "connect-src"] {
+        let selected = fallback.clone()
+        for part in rules {
+            let rule = part.trim()
+            if rule == kind || rule.starts_with("$kind ") {
+                selected = rule.clone()
+                break
+            }
+        }
+        if selected.is_empty() { continue }
+        let end = selected.find(" ") ?? selected.len()
+        let source = selected[end..].clone().trim()
+        let both = source == "'self' 'unsafe-inline'" || source == "'unsafe-inline' 'self'"
+        let local = source == "'self'" || both
+        let inline = source == "'unsafe-inline'" || both
+        if kind == "img-src" && !local { policy.images = false }
+        if kind == "media-src" && !local { policy.media = false }
+        if kind == "connect-src" && !local { policy.connect = false }
+        if kind == "style-src" {
+            policy.styles = policy.styles && inline
+            policy.sheets = policy.sheets && local
+        }
+        if kind == "script-src" {
+            policy.scripts = policy.scripts && inline
+            policy.modules = policy.modules && local
+        }
+    }
+    for part in rules {
+        let rule = part.trim()
+        if rule.starts_with("sandbox") || rule.starts_with("script-src-elem") { policy.scripts = false }
+        if rule.starts_with("style-src-") {
+            policy.styles = false
+            policy.sheets = false
+        }
+    }
+}

@@ -1,0 +1,144 @@
+namespace bloodzen
+
+priv const MAX_BODY: u64 = 1048576
+priv const MAX_HEADER: u64 = 16384
+priv const MAX_PREVIEW: u64 = 8192
+
+priv struct Policy {
+    scripts: bool = false
+    root: str = ""
+    port: u16 = 0
+}
+
+@derive(Copy, Eq)
+priv enum LoadError {
+    Denied, NoRoot, NoServer, Missing, UnsafeFile, TooLarge, Encoding, Connect,
+    Framing, Headers, Media, Status, Redirect, Timeout, Cancelled, Busy, DocumentLimit, Drawing
+}
+
+priv fn explain(e: LoadError) -> str {
+    match e {
+        .Denied => "Address blocked. Use a built-in page or a configured local resource.",
+        .NoRoot => "Fixtures disabled. Start with --fixtures and an absolute folder.",
+        .NoServer => "HTTP disabled. Start with --port and a local port.",
+        .Missing => "Fixture missing or unreadable.",
+        .UnsafeFile => "Unsafe fixture path, link or file type.",
+        .TooLarge => "Body exceeds 1 MiB.",
+        .Encoding => "Expected valid UTF-8 text without NUL characters.",
+        .Connect => "Local server unavailable or connection interrupted.",
+        .Framing => "Invalid or incomplete HTTP response.",
+        .Headers => "Invalid or oversized response headers.",
+        .Media => "Only uncompressed UTF-8 text/html and text/plain are supported.",
+        .Status => "Unexpected HTTP status.",
+        .Redirect => "Redirect blocked, repeated or over limit.",
+        .Timeout => "Load timed out.",
+        .Cancelled => "Stopped.",
+        .Busy => "Four loads already in progress.",
+        .DocumentLimit => "Document exceeds a processing or memory limit.",
+        .Drawing => "Could not draw this page at the current window size.",
+    }
+}
+
+priv enum Destination {
+    Internal,
+    Fixture { name: str },
+    Http { path: str },
+}
+
+priv fn configuration(args: Vec<str>) -> Policy {
+    let p = Policy {}
+    if args.len() % 2 != 0 || args.len() > 4 { return Policy {} }
+    let i: u64 = 0
+    while i < args.len() {
+        let value = args[i + 1].clone()
+        if args[i] == "--port" && p.port == 0 {
+            let port = std.num.parse_u64(value) ?? 0
+            if port == 0 || port > 65535 || "$port" != value { return Policy {} }
+            p.port = port.to_u16()
+        } else if (args[i] == "--fixtures" || args[i] == "--trusted-scripts") && p.root.is_empty() && valid_root(value) {
+            p.scripts = args[i] == "--trusted-scripts"
+            p.root = move value
+        } else { return Policy {} }
+        i += 2
+    }
+    p
+}
+
+priv fn script_permission(p: Policy, url: str) -> bool {
+    p.scripts && (authorize(p, url) is .Ok(.Fixture { .. })) && url.ends_with(".html")
+}
+
+priv fn valid_root(s: str) -> bool {
+    if s.len() < 4 || s.len() > 512 || !std.text.is_ascii_alpha(s.byte(0)) || !s[1..].starts_with(":\\") { return false }
+    let tail = s[3..].clone()
+    let parts = tail.split("\\")
+    if parts.len() > 32 { return false }
+    for part in parts {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") { return false }
+        for c in part.chars() {
+            if c < 32 || c == 34 || c == 42 || c == 47 || c == 58 ||
+                c == 60 || c == 62 || c == 63 || c == 124 { return false }
+        }
+    }
+    true
+}
+
+priv fn origin(p: Policy) -> str { "http://127.0.0.1:${p.port}" }
+
+priv fn segment(s: str) -> bool {
+    if s.is_empty() || s.len() > 120 || s.starts_with(".") || s.ends_with(".") || s.contains("..") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 && b != 46 { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Purpose { Page, Sheet, Image, Script, Audio, Video }
+
+priv fn fixture_name(name: str) -> bool { permitted_name(name, .Page) }
+
+priv fn permitted_name(name: str, purpose: Purpose) -> bool {
+    if !segment(name) { return false }
+    let ok = match purpose {
+        .Page => name.ends_with(".html") || name.ends_with(".txt"),
+        .Sheet => name.ends_with(".css"),
+        .Script => name.ends_with(".js"),
+        .Audio => name.ends_with(".wav"),
+        .Video => name.ends_with(".avi"),
+        .Image => name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg"),
+    }
+    if !ok { return false }
+    let parts = name.split(".")
+    if parts.len() != 2 { return false }
+    let stem = std.text.ascii_lower_str(parts[0])
+    if stem == "nul" || stem == "con" || stem == "prn" || stem == "aux" { return false }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        return stem.byte(3) < 48 || stem.byte(3) > 57
+    }
+    true
+}
+
+priv fn authorize(p: Policy, url: str) -> Result<Destination, LoadError> {
+    authorize_for(p, url, .Page)
+}
+
+priv fn authorize_for(p: Policy, url: str, purpose: Purpose) -> Result<Destination, LoadError> {
+    if url.len() > 2048 { return .Err(.Denied) }
+    if purpose == .Page && (url == "bloodzen://welcome" || url == "bloodzen://blank" || url == "bloodzen://about") { return .Ok(.Internal) }
+    let prefix = "bloodzen://fixture/"
+    if purpose == .Script && (!p.scripts || !url.starts_with(prefix)) { return .Err(.Denied) }
+    if (purpose == .Audio || purpose == .Video) && !url.starts_with(prefix) { return .Err(.Denied) }
+    if url.starts_with(prefix) {
+        let name = url[prefix.len()..].clone()
+        if !permitted_name(name, purpose) { return .Err(.Denied) }
+        if !valid_root(p.root) { return .Err(.NoRoot) }
+        return .Ok(.Fixture { name: move name })
+    }
+    if p.port == 0 && url.starts_with("http://127.0.0.1:") { return .Err(.NoServer) }
+    let .Some(target) = web_address(url) else { return .Err(.Denied) }
+    let allowed = WebAddress { scheme: "http", host: "127.0.0.1", port: p.port, path: "/" }
+    if !same_origin(target, allowed) || url != "${origin(p)}${target.path}" { return .Err(.Denied) }
+    .Ok(.Http { path: target.path.clone() })
+}

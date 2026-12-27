@@ -1,0 +1,135 @@
+namespace bloodzen
+
+priv fn js_promise(mut vm: JsState, move value: Option<JsValue>) -> JsValue fails { ScriptError } {
+    if vm.promises.len() >= 128 { fail ScriptError {} }
+    let id = vm.promises.len()
+    if value is .Some(v) { js_charge(mut vm, js_size(v))? }
+    vm.promises.push(move value)
+    .Promise { id }
+}
+
+priv fn js_queue(mut vm: JsState, callback: JsValue, due: u64, source: u64, destination: u64) fails { ScriptError } {
+    if vm.jobs.len() >= 64 || !(callback is .Function { .. }) { fail ScriptError {} }
+    let waiting = source != 0 && js_ready(vm, source)?.is_none()
+    vm.jobs.push(JsTask { callback: callback.clone(), due, source, destination, waiting })
+}
+
+priv fn js_ready(vm: JsState, id: u64) -> Option<JsValue> fails { ScriptError } {
+    let current = id
+    for _i in 0..128 {
+        let .Some(v) = vm.promises[current] else { return .None }
+        if v is .Promise { id: next } { current = next }
+        else { return .Some(v.clone()) }
+    }
+    fail ScriptError {}
+}
+
+// Drain runnable microtasks before a timer. One clock sample makes tests deterministic.
+priv fn js_drain(code: Vec<JsExpr>, mut vm: JsState, mut doc: Document, now: u64) fails { ScriptError } {
+    for _i in 0..128 {
+        // A continuation joins the end of the queue when its promise settles.
+        let cursor: u64 = 0
+        let count = vm.jobs.len()
+        for _job in 0..count {
+            if vm.jobs[cursor].waiting && js_ready(vm, vm.jobs[cursor].source)?.is_some() {
+                let .Some(job) = vm.jobs.try_remove(cursor) else { fail ScriptError {} }
+                job.waiting = false
+                vm.jobs.push(move job)
+            } else { cursor += 1 }
+        }
+        let index = vm.jobs.len()
+        let earliest = std.u64.MAX
+        for i in 0..vm.jobs.len() {
+            let due = vm.jobs[i].due
+            if due > now || due >= earliest { continue }
+            if vm.jobs[i].waiting { continue }
+            index = i
+            earliest = due
+            if due == 0 { break }
+        }
+        if index == vm.jobs.len() { return }
+        let .Some(task) = vm.jobs.try_remove(index) else { fail ScriptError {} }
+        let args: Vec<JsValue> = []
+        if task.source != 0 {
+            let .Some(arg) = js_ready(vm, task.source)? else { fail ScriptError {} }
+            args.push(arg.clone())
+        }
+        let result = js_invoke(code, mut vm, mut doc, task.callback, args, 0)?
+        if vm.thrown { fail ScriptError {} }
+        if task.destination != 0 {
+            js_charge(mut vm, js_size(result))?
+            vm.promises[task.destination] = .Some(move result)
+        }
+    }
+    fail ScriptError {}
+}
+
+priv fn js_start(mut doc: Document, source: str, deadline: u64) -> Scripts fails { ScriptError } {
+    let p = JsParser { tokens: js_tokens(source)? }
+    js_program(mut doc, move p, [], "", deadline)?
+}
+
+// One local dependency, with a separate lexical environment. Only named
+// exports cross into the importing module.
+priv fn js_program(mut doc: Document, move p: JsParser, imports: Vec<str>, library: str, deadline: u64) -> Scripts fails { ScriptError } {
+    let vm = JsState { deadline }
+    let global = js_object(mut vm, 0)?
+    if !imports.is_empty() {
+        let dep = JsParser { tokens: js_tokens(library)?, module: true }
+        let start = js_block(mut dep, 0)?
+        if dep.pos + 1 != dep.tokens.len() { fail ScriptError {} }
+        let local = js_object(mut vm, 0)?
+        let _done = js_eval(dep.code, mut vm, mut doc, local, start, 0)?
+        if vm.thrown || vm.returning { fail ScriptError {} }
+        for name in imports {
+            if !dep.exports.contains(name) { fail ScriptError {} }
+            let value = js_get(vm, local, name)?
+            js_define(mut vm, global, name, value, true)?
+        }
+        p.code = move dep.code
+    }
+    let root = js_block(mut p, 0)?
+    if p.pos + 1 != p.tokens.len() { fail ScriptError {} }
+    let _result = js_eval(p.code, mut vm, mut doc, global, root, 0)?
+    if vm.thrown || vm.returning { fail ScriptError {} }
+    js_drain(p.code, mut vm, mut doc, 0)?
+    Scripts { code: move p.code, state: move vm }
+}
+
+priv fn js_dispatch(code: Vec<JsExpr>, mut vm: JsState, mut doc: Document, target: u64, event: str) -> bool fails { ScriptError } {
+    if target >= doc.nodes.len() { fail ScriptError {} }
+    let interested = false
+    for listener in vm.listeners {
+        if listener.event == event { interested = true }
+    }
+    if !interested { return true }
+    let path: Vec<u64> = [target]
+    let parent = target
+    while parent != 0 {
+        parent = doc.nodes[parent].parent
+        path.push(parent)
+    }
+    vm.stopped = false
+    vm.prevented = false
+    let count = vm.listeners.len()
+    let object = js_object(mut vm, 0)?
+    vm.event_object = object
+    js_define(mut vm, object, "target", .Element { id: target }, true)?
+    js_define(mut vm, object, "type", .Text { value: event.clone() }, true)?
+    for pass in 0..2 {
+        for i in 0..path.len() {
+            if vm.stopped { break }
+            let node = if pass == 0 { path[path.len()-1-i] } else { path[i] }
+            for j in 0..count {
+                if vm.listeners[j].node != node || vm.listeners[j].capture != (pass == 0) || vm.listeners[j].event != event { continue }
+                js_put(mut vm, object, "currentTarget", .Element { id: node })?
+                let callback = vm.listeners[j].callback.clone()
+                let _value = js_invoke(code, mut vm, mut doc, callback, [.Object { id: object }], 0)?
+                if vm.thrown { fail ScriptError {} }
+            }
+        }
+    }
+    vm.event_object = 0
+    js_drain(code, mut vm, mut doc, 0)?
+    !vm.prevented
+}

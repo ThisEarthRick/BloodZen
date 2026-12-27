@@ -1,0 +1,58 @@
+Package {
+    name: "bloodzen"
+    entry: "bloodzen.main"
+    ffi: Ffi {
+        symbols: [
+            "CreateFileW", "GetFileInformationByHandle", "GetFileType", "GetDriveTypeW",
+            "GetFinalPathNameByHandleW", "CloseHandle", "ReadFile", "SetTimer", "Sleep",
+            "bz_window",
+            "BeginPaint", "EndPaint", "InvalidateRect", "GetDlgCtrlID", "GetFocus",
+            "SetBkColor", "SetDCBrushColor", "DrawTextW", "DwmSetWindowAttribute",
+            "GetWindowLongPtrW", "SetWindowLongPtrW", "GetCursorPos", "WindowFromPoint",
+            "WSAStartup", "WSACleanup", "GetAddrInfoW", "FreeAddrInfoW",
+            "GetModuleFileNameW", "CreateAppContainerProfile", "DeleteAppContainerProfile", "FreeSid",
+            "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList",
+            "LocalAlloc", "LocalFree", "CreateProcessW", "OpenProcessToken", "GetTokenInformation",
+            "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject",
+            "ResumeThread", "WaitForSingleObject", "GetExitCodeProcess", "TerminateProcess",
+            "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSetTimeouts",
+            "WinHttpSetOption", "WinHttpSendRequest", "WinHttpReceiveResponse",
+            "WinHttpQueryHeaders", "WinHttpReadData", "WinHttpCloseHandle",
+            "GdiplusStartup", "GdiplusShutdown", "SHCreateMemStream", "IUnknown_AtomicRelease",
+            "GdipCreateBitmapFromStream", "GdipGetImageWidth", "GdipGetImageHeight",
+            "GdipBitmapGetPixel", "GdipDisposeImage", "StretchDIBits",
+            "CreateDirectoryW", "GetLastError", "WriteFile", "FlushFileBuffers", "MoveFileExW", "DeleteFileW",
+            "PlaySoundW", "SaveDC", "IntersectClipRect", "RestoreDC",
+            "GetDC", "ReleaseDC", "CreateCompatibleDC", "CreateCompatibleBitmap",
+            "SelectObject", "DeleteDC", "DeleteObject", "CreateFontW", "SetTextColor",
+            "SetBkMode", "GetTextExtentPoint32W", "TextOutW", "CreateSolidBrush", "FillRect",
+            "SetWindowSubclass",
+            "DefSubclassProc",
+            "DefWindowProcW",
+            "CreateWindowExW",
+            "GetMessageW",
+            "TranslateMessage",
+            "DispatchMessageW",
+            "IsDialogMessageW",
+            "PostMessageW",
+            "PostQuitMessage",
+            "SendMessageW",
+            "GetDlgItem",
+            "SetWindowTextW",
+            "GetWindowTextW",
+            "MoveWindow",
+            "GetClientRect",
+            "GetWindowRect",
+            "SetWindowPos",
+            "IsZoomed",
+            "SetFocus",
+            "ShowWindow",
+            "EnableWindow",
+            "GetStockObject",
+            "GetKeyState",
+            "GetDpiForWindow"
+        ]
+        windows: Link { libs: ["user32", "comctl32", "gdi32", "dwmapi", "kernel32", "gdiplus", "shlwapi", "winmm", "winhttp", "userenv", "advapi32", "ws2_32"] }
+    }
+    toolchain: "0.0.23"
+}

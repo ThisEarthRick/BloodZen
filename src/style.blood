@@ -1,0 +1,193 @@
+namespace bloodzen
+
+priv struct Style {
+    face: Face = Face {}
+    block: bool = false
+    hidden: bool = false
+    background: u32 = std.u32.MAX
+    margin: Sides = Sides {}
+    padding: Sides = Sides {}
+    border: i32 = 0
+    edge: u32 = 0
+    width: i32 = -1
+    percent: bool = false
+    height: i32 = -1
+    minimum: i32 = 0
+    maximum: i32 = 16384
+    border_box: bool = false
+    grid: bool = false
+    flex: bool = false
+    columns: i32 = 1
+    gap: i32 = 0
+    clip: bool = false
+    relative: bool = false
+    left: i32 = 0
+    top: i32 = 0
+}
+
+priv fn defaults(tag: str, parent: Face, link: bool) -> Style {
+    let s = Style { face: parent, block: block_tag(tag) }
+    let level = heading_level(tag)
+    if level > 0 {
+        s.face.size = 36 - level * 4
+        s.face.bold = true
+        s.margin = uniform(10)
+    }
+    if tag == "p" || tag == "body" { s.margin = uniform(8) }
+    if tag == "ul" || tag == "ol" { s.padding = uniform(12) }
+    if tag == "strong" { s.face.bold = true }
+    if tag == "em" { s.face.italic = true }
+    if tag == "button" {
+        s.block = true
+        s.padding = uniform(6)
+        s.background = 0xeeeeee
+    }
+    if link {
+        s.face.color = 0xbe5015
+        s.face.underline = true
+    }
+    s
+}
+
+priv fn apply_properties(mut s: Style, props: Vec<Property>) {
+    for p in props {
+        if p.key == "color" { s.face.color = p.color }
+        else if p.key == "background-color" || p.key == "background" { s.background = p.color }
+        else if p.key == "border" {
+            s.border = p.n
+            s.edge = p.color
+        } else if p.key == "width" || p.key == "percent" {
+            s.width = p.n
+            s.percent = p.key == "percent"
+        } else if p.key == "height" { s.height = p.n }
+        else if p.key == "margin" { s.margin = p.sides }
+        else if p.key == "padding" { s.padding = p.sides }
+        else if p.key == "font-size" { s.face.size = p.n }
+        else if p.key == "font-weight" { s.face.bold = p.n != 0 }
+        else if p.key == "font-style" { s.face.italic = p.n != 0 }
+        else if p.key == "text-decoration" { s.face.underline = p.n != 0 }
+        else if p.key == "line-height" { s.face.line = p.n }
+        else if p.key == "min-width" { s.minimum = p.n }
+        else if p.key == "max-width" { s.maximum = p.n }
+        else if p.key == "box-sizing" { s.border_box = p.n == 1 }
+        else if p.key == "grid-template-columns" { s.columns = p.n }
+        else if p.key == "gap" { s.gap = p.n }
+        else if p.key == "overflow" { s.clip = p.n == 1 }
+        else if p.key == "position" { s.relative = p.n == 1 }
+        else if p.key == "top" { s.top = p.n }
+        else if p.key == "left" { s.left = p.n }
+        else if p.key == "direction" { s.face.rtl = p.n == 1 }
+        else if p.key == "font-family" { s.face.family = p.n }
+        else if p.key == "display" {
+            s.grid = p.n == 3
+            s.flex = p.n == 4
+            s.block = p.n == 1 || s.grid || s.flex
+            s.hidden = p.n == 2
+        }
+    }
+}
+
+priv struct SelectorAttrs {
+    id: str = ""
+    classes: Vec<str> = []
+}
+
+priv fn selector_attrs(node: Node) -> SelectorAttrs {
+    let result = SelectorAttrs { id: attr(node.attrs, "id") }
+    let classes = attr(node.attrs, "class")
+    if !classes.is_empty() {
+        result.classes = classes.replace("\n", " ").replace("\t", " ").replace("\r", " ").replace("\x0c", " ").split(" ")
+    }
+    result
+}
+
+// Match from right to left. Each ancestor attempt costs work, even when a
+// nearer match fails further up the chain. Recursion is limited to eight parts.
+priv fn matches_rule(doc: Document, attrs: Vec<SelectorAttrs>, node: u64,
+    parts: Vec<Compound>, index: u64, mut work: u64) -> bool fails { EngineLimit } {
+    work += 1 + attrs[node].classes.len() * parts[index].classes.len()
+    if work > 500000 { fail EngineLimit {} }
+    if parts[index].state == "checked" && !doc.nodes[node].checked { return false }
+    if parts[index].state == "disabled" && !doc.nodes[node].disabled { return false }
+    if parts[index].state == "open" && !doc.nodes[node].expanded { return false }
+    if !parts[index].tag.is_empty() && parts[index].tag != doc.nodes[node].tag { return false }
+    if !parts[index].id.is_empty() && parts[index].id != attrs[node].id { return false }
+    for name in parts[index].classes {
+        if !attrs[node].classes.contains(name) { return false }
+    }
+    if index == 0 { return true }
+    let ancestor = node
+    while ancestor != 0 {
+        ancestor = doc.nodes[ancestor].parent
+        if matches_rule(doc, attrs, ancestor, parts, index - 1, mut work)? { return true }
+        if parts[index].direct { break }
+    }
+    false
+}
+
+priv fn compute_styles(doc: Document, cancelled: () -> bool) -> Vec<Style> fails { EngineLimit } {
+    styles_at(doc, 0, cancelled)?
+}
+
+priv fn styles_at(doc: Document, width: i32, cancelled: () -> bool) -> Vec<Style> fails { EngineLimit } {
+    let rules: Vec<Rule> = []
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for node in doc.nodes {
+        if node.inert { continue }
+        if node.tag == "link" && !node.text.is_empty() {
+            bytes += node.text.len()
+            if bytes > 131072 || cancelled() { fail EngineLimit {} }
+            stylesheet(css_syntax(node.text), mut rules, mut count, width, true)?
+        }
+        if node.tag == "style" && doc.policy.styles {
+            for child in node.children {
+                bytes += doc.nodes[child].text.len()
+                if bytes > 131072 || cancelled() { fail EngineLimit {} }
+                stylesheet(css_syntax(doc.nodes[child].text), mut rules, mut count, width, true)?
+            }
+        }
+    }
+    // The low ten bits hold source order, including expanded selector lists.
+    rules.sort_by { a, b =>
+        if a.rank < b.rank { Ordering.Less } else if a.rank == b.rank { Ordering.Equal } else { Ordering.Greater }
+    }
+    let styles: Vec<Style> = []
+    let attrs: Vec<SelectorAttrs> = []
+    let work: u64 = 0
+    for i in 0..doc.nodes.len() {
+        if i % 32 == 0 && cancelled() { fail EngineLimit {} }
+        attrs.push(SelectorAttrs {})
+        let parent = if i == 0 { Face {} } else { styles[doc.nodes[i].parent].face }
+        if doc.nodes[i].inert {
+            styles.push(Style { hidden: true })
+            continue
+        }
+        let tag = doc.nodes[i].tag.clone()
+        if tag == "#text" {
+            styles.push(Style { face: parent })
+            continue
+        }
+        let link = tag == "a" && !attr(doc.nodes[i].attrs, "href").is_empty()
+        let style = defaults(tag, parent, link)
+        let direction = attr(doc.nodes[i].attrs, "dir")
+        if direction == "rtl" || direction == "ltr" { style.face.rtl = direction == "rtl" }
+        attrs[i] = selector_attrs(doc.nodes[i])
+        let inline = attr(doc.nodes[i].attrs, "style")
+        for rule in rules {
+            if matches_rule(doc, attrs, i, rule.selector.parts, rule.selector.parts.len() - 1, mut work)? {
+                work += rule.props.len()
+                if work > 500000 { fail EngineLimit {} }
+                apply_properties(mut style, rule.props)
+            }
+        }
+        if doc.policy.styles && !inline.is_empty() {
+            bytes += inline.len()
+            if bytes > 131072 { fail EngineLimit {} }
+            apply_properties(mut style, declarations(css_syntax(inline), mut count)?)
+        }
+        if hidden_tag(tag) || has_attr(doc.nodes[i].attrs, "hidden") { style.hidden = true }
+        styles.push(style)
+    }
+    styles
+}

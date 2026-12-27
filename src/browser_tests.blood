@@ -1,0 +1,147 @@
+namespace bloodzen
+
+test "startup and closing active, inactive and final tabs" {
+    let b = start()
+    assert b.spaces.len() == 1
+    assert b.spaces[0].name == "Personal"
+    assert current(b.spaces[0].tabs[0]) == .Welcome
+    assert new_tab(mut b) == ""
+    assert new_tab(mut b) == ""
+    select_tab(mut b.spaces[0], 3)
+    close_tab(mut b, 3)
+    assert b.spaces[0].selected == 4
+    close_tab(mut b, 2)
+    assert b.spaces[0].selected == 4
+    close_tab(mut b, 4)
+    assert b.spaces[0].selected == 5
+    assert current(b.spaces[0].tabs[0]) == .Blank
+    for i in 0..100 {
+        assert new_tab(mut b) == ""
+        assert b.spaces[0].selected == i + 6
+        close_tab(mut b, i + 6)
+        assert b.spaces[0].selected == 5
+    }
+}
+
+test "workspace selection and history are independent" {
+    let b = start()
+    assert new_tab(mut b) == ""
+    begin(mut b.spaces[0].tabs[1], Policy {}, 1, "bloodzen://about", .None)
+    assert new_space(mut b, "   ") != ""
+    assert new_space(mut b, "  Études 東京 🌍  ") == ""
+    assert b.spaces[1].name == "Études 東京 🌍"
+    assert current(b.spaces[1].tabs[0]) == .Blank
+    select_space(mut b, 1)
+    select_space(mut b, 99)
+    select_tab(mut b.spaces[0], 5)
+    close_tab(mut b, 5)
+    assert space_index(b) == 0
+    assert tab_index(b.spaces[0]) == 1
+    assert current(b.spaces[0].tabs[1]) == .About
+    assert b.spaces[0].tabs[0].history.len() == 1
+    select_space(mut b, 4)
+    assert b.spaces[1].selected == 5
+}
+
+test "history boundaries, repeated address, reload and branching" {
+    let t = make_tab(42, .Welcome)
+    revisit(mut t, Policy {}, 1, .Back)
+    begin(mut t, Policy {}, 1, " bloodzen://about ", .None)
+    begin(mut t, Policy {}, 1, "bloodzen://blank", .None)
+    revisit(mut t, Policy {}, 1, .Forward)
+    assert t.cursor == 2
+    revisit(mut t, Policy {}, 1, .Back)
+    revisit(mut t, Policy {}, 1, .Reload)
+    begin(mut t, Policy {}, 1, "bloodzen://about", .None)
+    assert can_forward(t)
+    revisit(mut t, Policy {}, 1, .Forward)
+    assert current(t) == .Blank
+    revisit(mut t, Policy {}, 1, .Back)
+    begin(mut t, Policy {}, 1, "bloodzen://welcome", .None)
+    assert !can_forward(t)
+    assert t.history.len() == 3
+    assert current(t) == .Welcome
+}
+
+test "unsupported input cannot replace a committed page or forward entry" {
+    let t = make_tab(1, .About)
+    t.history.push(HistoryEntry { page: .Blank })
+    let bad = ["", "   ", "https://example.com", "file:///c:/", "javascript:foo", "bloodzen://about/"]
+    for url in bad {
+        begin(mut t, Policy {}, 1, url, .None)
+        assert !t.error.is_empty()
+        assert current(t) == .About && t.cursor == 0 && can_forward(t)
+    }
+    let url = "bloodzen://blank"
+    for _i in 0..2032 { url.push(" ") }
+    begin(mut t, Policy {}, 1, url, .None)
+    assert t.error.is_empty()
+    url.push(" ")
+    begin(mut t, Policy {}, 1, url, .None)
+    assert !t.error.is_empty()
+    revisit(mut t, Policy {}, 1, .Reload)
+    assert t.error.is_empty()
+}
+
+test "collection limits and history eviction" {
+    let b = start()
+    for _i in 0..15 { assert new_space(mut b, "Space") == "" }
+    assert new_space(mut b, "Overflow") != ""
+    for _i in 0..48 { assert new_tab(mut b) == "" }
+    assert new_tab(mut b) != ""
+    assert tab_count(b) == 64 && b.spaces.len() == 16
+    let t = make_tab(1, .Welcome)
+    for i in 0..128 {
+        begin(mut t, Policy {}, 1, "bloodzen://about", .None)
+        t.session.scroll = i.to_i32() + 1
+        begin(mut t, Policy {}, 1, "bloodzen://blank", .None)
+    }
+    assert t.history.len() == 256 && t.cursor == 255
+    assert t.history[0].page == .About && t.history[0].scroll == 1
+    assert t.history[254].scroll == 128
+}
+
+test "workspace limits refuse creation without consuming IDs" {
+    let b = start()
+    let name = ""
+    for _i in 0..32 { name.push("🌍") }
+    assert new_space(mut b, name) == ""
+    assert new_space(mut b, " $name") != ""
+    assert new_space(mut b, "$name ") != ""
+    name.push("x")
+    assert new_space(mut b, name) != ""
+    assert b.next_id == 5 && b.active == 3
+    for _i in 0..62 { assert new_tab(mut b) == "" }
+    let next = b.next_id
+    assert new_space(mut b, "No room") != ""
+    assert b.next_id == next && b.spaces.len() == 2
+    close_tab(mut b, 4)
+    assert new_space(mut b, "Room now") == ""
+    assert b.active == next && tab_count(b) == 64
+}
+
+test "mixed actions preserve unique records and valid selections" {
+    let b = start()
+    for step in 0..24 {
+        if step % 4 == 0 { assert new_space(mut b, "Shared name") == "" }
+        let target = b.spaces[step % b.spaces.len()].id
+        select_space(mut b, target)
+        let i = space_index(b)
+        let previous = b.spaces[i].selected
+        assert new_tab(mut b) == ""
+        let j = tab_index(b.spaces[i])
+        begin(mut b.spaces[i].tabs[j], Policy {}, 1, "bloodzen://about", .None)
+        if step % 2 == 0 { close_tab(mut b, previous) }
+        let ids: Vec<u64> = []
+        for space in b.spaces {
+            assert !ids.contains(space.id)
+            ids.push(space.id)
+            assert tab_index(space) < space.tabs.len()
+            for tab in space.tabs {
+                assert !ids.contains(tab.id)
+                ids.push(tab.id)
+                assert tab.cursor < tab.history.len()
+            }
+        }
+    }
+}

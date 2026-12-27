@@ -1,0 +1,62 @@
+namespace bloodzen
+
+// Diagnostic only. No page, redirect, proxy or profile can supply an endpoint.
+// WinHTTP owns TLS, chain and name verification. No certificate exceptions.
+priv extern service Transport {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn request(conn: u64, verb: u64, @ptr path: [u16], version: u64, referer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn timeouts(h: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn set(h: u64, key: u32, @ptr value: [u32], bytes: u32) -> i32 = "WinHttpSetOption"
+    fn send(h: u64, headers: u64, length: u32, data: u64, size: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(h: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query(h: u64, key: u32, name: u64, @ptr mut value: [u32], @ptr mut size: [u32], index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(h: u64, @ptr mut bytes: [u8], size: u32, @ptr mut count: [u32]) -> i32 = "WinHttpReadData"
+    fn close(h: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+priv fn close_transport(h: u64) needs { Transport } { let _ok = Transport.close(h) }
+
+priv fn check_transport(port: u16, tls: bool) -> u8 needs { Transport, ProfileFiles, std.sys.Stdio } {
+    let session = Transport.open(std.sys.utf8_to_utf16_nul("BloodZen/0.6"), 1, 0, 0, 0)
+    if session == 0 { return 20 }
+    defer close_transport(session)
+    // TLS 1.2 and 1.3 only. No proxy discovery or retry loop.
+    if Transport.timeouts(session, 500, 1000, 1000, 1000) == 0 ||
+        Transport.set(session, 84, [0x2800], 4) == 0 || Transport.set(session, 4, [1], 4) == 0 { return 21 }
+    let conn = Transport.connect(session, std.sys.utf8_to_utf16_nul("127.0.0.1"), port, 0)
+    if conn == 0 { return 22 }
+    defer close_transport(conn)
+    // The gzip test uses a separate HTTP endpoint. Never retry a TLS failure in plain text.
+    let path = if tls { "/bloodzen-check" } else { "/bloodzen-gzip" }
+    let flags: u32 = if tls { 0x800000 } else { 0 }
+    let req = Transport.request(conn, 0, std.sys.utf8_to_utf16_nul(path), 0, 0, 0, flags)
+    if req == 0 { return 23 }
+    defer close_transport(req)
+    // Disable cookies, redirects, authentication and reuse. Require revocation
+    // checks, cap response headers and request Windows gzip decoding.
+    if Transport.set(req, 63, [15], 4) == 0 || (tls && Transport.set(req, 79, [1], 4) == 0) ||
+        Transport.set(req, 91, [16384], 4) == 0 || Transport.set(req, 118, [1], 4) == 0 { return 24 }
+    let deadline = std.perf.now_ns() + 5000000000
+    if Transport.send(req, 0, 0, 0, 0, 0, 0) == 0 || Transport.receive(req, 0) == 0 {
+        let error = ProfileFiles.error()
+        std.sys.Stdio.eprintln("WinHTTP failed ($error)")
+        return 25
+    }
+    let size: Vec<u32> = [4]
+    let status: Vec<u32> = [0]
+    if Transport.query(req, 0x20000013, 0, mut status, mut size, 0) == 0 || status[0] != 200 { return 26 }
+    let expected = std.bytes.of_str("BloodZen OK")
+    let buf = Vec.filled<u8>(12, 0)
+    let count: Vec<u32> = [0]
+    let pos: u64 = 0
+    loop {
+        if Transport.read(req, mut buf, 12, mut count) == 0 || std.perf.now_ns() >= deadline { return 27 }
+        if count[0] == 0 { break }
+        for i in 0..count[0].to_u64() {
+            if pos >= expected.len() || buf[i] != expected[pos] { return 28 }
+            pos += 1
+        }
+    }
+    if pos == expected.len() { 0 } else { 28 }
+}

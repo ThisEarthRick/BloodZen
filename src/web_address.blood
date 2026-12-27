@@ -1,0 +1,49 @@
+namespace bloodzen
+
+// Parsing a web address never grants a connection. Only canonical URLs
+// admitted by authorize_for can reach the browser's GET implementation.
+priv struct WebAddress {
+    scheme: str
+    host: str
+    port: u16
+    path: str
+}
+
+priv fn web_address(url: str) -> Option<WebAddress> {
+    if url.len() > 2048 { return .None }
+    let split = url.find("://") ?? { return .None }
+    let scheme = std.text.ascii_lower_str(url[0..split].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest = url[split + 3..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone().split(":")
+    if authority.is_empty() || authority.len() > 2 { return .None }
+    let host = std.text.ascii_lower_str(authority[0])
+    if host.is_empty() || host.len() > 253 { return .None }
+    if host != "127.0.0.1" {
+        for label in host.split(".") {
+            if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .None }
+            for i in 0..label.len() {
+                if !std.text.is_ascii_alnum(label.byte(i)) && label.byte(i) != 45 { return .None }
+            }
+        }
+        // Leave alternative numeric host spellings outside this grammar.
+        if !std.text.is_ascii_alpha(host.byte(host.len()-1)) { return .None }
+    }
+    let port: u64 = if scheme == "https" { 443 } else { 80 }
+    if authority.len() == 2 {
+        port = std.num.parse_u64(authority[1]) ?? 0
+        if port == 0 || port > 65535 || "$port" != authority[1] { return .None }
+    }
+    let path = if slash == rest.len() { "/" } else { rest[slash..].clone() }
+    if path != "/" {
+        for part in path[1..].clone().split("/") {
+            if !segment(part) { return .None }
+        }
+    }
+    .Some(WebAddress { scheme: move scheme, host: move host, port: port.to_u16(), path: move path })
+}
+
+priv fn same_origin(a: WebAddress, b: WebAddress) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}

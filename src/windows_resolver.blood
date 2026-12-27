@@ -1,0 +1,46 @@
+namespace bloodzen
+
+@repr(C)
+@derive(Copy)
+priv struct AddressInfo {
+    flags: i32 = 0
+    family: i32 = 2
+    kind: i32 = 1
+    protocol: i32 = 6
+    length: u64 = 0
+    name: u64 = 0
+    address: u64 = 0
+    next: u64 = 0
+}
+
+priv extern service Resolver {
+    fn startup(version: u16, @ptr mut data: [u64]) -> i32 = "WSAStartup"
+    fn cleanup() -> i32 = "WSACleanup"
+    fn lookup(@ptr name: [u16], service_name: u64, hints: AddressInfo, @ptr mut out: [u64]) -> i32 = "GetAddrInfoW"
+    fn release(list: u64) = "FreeAddrInfoW"
+}
+
+priv fn close_resolver() needs { Resolver } { let _result = Resolver.cleanup() }
+
+// Verify every IPv4 TCP answer. This probe has no user-controlled hostname
+// and never opens a connection or changes the browser's authorization policy.
+priv fn check_localhost() -> u8 needs { Resolver, std.Unsafe } {
+    let state = Vec.filled<u64>(64, 0)
+    if Resolver.startup(0x0202, mut state) != 0 { return 50 }
+    defer close_resolver()
+    let result: Vec<u64> = [0]
+    if Resolver.lookup(std.sys.utf8_to_utf16_nul("localhost"), 0, AddressInfo {}, mut result) != 0 || result[0] == 0 { return 51 }
+    defer Resolver.release(result[0])
+    let current = result[0]
+    // The OS owns both pointers until FreeAddrInfoW. sockaddr_in has the
+    // family at byte 0 and the network-order IPv4 address at byte 4.
+    for _answer in 0..16 {
+        let item = std.ffi.Ptr.read(std.ffi.Ptr.from_raw<AddressInfo>(current))
+        if item.family != 2 || item.length != 16 || item.address == 0 { return 52 }
+        let addr = std.ffi.Ptr.from_raw<u32>(item.address)
+        if std.ffi.Ptr.read_at(addr, 1) != 0x0100007f { return 52 }
+        if item.next == 0 { return 0 }
+        current = item.next
+    }
+    52
+}

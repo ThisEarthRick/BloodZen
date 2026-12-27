@@ -1,0 +1,243 @@
+namespace bloodzen
+
+// The script host has no filesystem, network, browser state or Windows handles.
+// Only host-created node references can reach the document.
+priv fn js_query(mut vm: JsState, doc: Document, selector: str, all: bool, by_id: bool) -> JsValue fails { ScriptError } {
+    if by_id && selector.is_empty() { return .Null }
+    let pattern = if by_id { "*" } else { selector.clone() }
+    let .Some(sel) = parse_selector(pattern) else { fail ScriptError {} }
+    let attrs: Vec<SelectorAttrs> = []
+    let collection = if all { js_object(mut vm, 0)? } else { 0 }
+    let count: u64 = 0
+    let work: u64 = 0
+    for i in 0..doc.nodes.len() {
+        if i % 32 == 0 && std.perf.now_ns() >= vm.deadline { fail ScriptError {} }
+        attrs.push(selector_attrs(doc.nodes[i]))
+        if doc.nodes[i].tag == "#text" || doc.nodes[i].inert || doc.nodes[i].detached { continue }
+        vm.steps += 1
+        if vm.steps > 20000 { fail ScriptError {} }
+        let matched = if by_id { attrs[i].id == selector }
+            else { matches_rule(doc, attrs, i, sel.parts, sel.parts.len() - 1, mut work) catch { EngineLimit { .. } => { fail ScriptError {} } } }
+        if matched {
+            if !all { return .Element { id: i } }
+            js_define(mut vm, collection, "$count", .Element { id: i }, true)?
+            count += 1
+        }
+    }
+    if !all { return .Null }
+    js_define(mut vm, collection, "length", .Number { value: count.to_f64() }, true)?
+    .Object { id: collection }
+}
+
+priv fn js_member(vm: JsState, doc: Document, receiver: JsValue, key: str) -> JsValue fails { ScriptError } {
+    if receiver is .Url { file } {
+        if key == "href" { return .Text { value: "bloodzen://fixture/$file" } }
+        if key == "pathname" { return .Text { value: "/$file" } }
+        if key == "protocol" { return .Text { value: "bloodzen:" } }
+        if key == "host" { return .Text { value: "fixture" } }
+    }
+    if receiver is .Request { file } {
+        if key == "url" { return .Text { value: "bloodzen://fixture/$file" } }
+        if key == "method" { return .Text { value: "GET" } }
+    }
+    if receiver is .Object { id } { return js_get(vm, id, key)? }
+    if receiver is .Text { value } {
+        if key == "length" { return .Number { value: (std.sys.utf8_to_utf16_nul(value).len() - 1).to_f64() } }
+    }
+    if receiver is .Response { .. } {
+        if key == "ok" { return .Boolean { value: true } }
+        if key == "status" { return .Number { value: 200.0 } }
+    }
+    if receiver is .Host { name } {
+        if name == "document" && key == "body" { return .Element { id: 2 } }
+        if name == "document" && key == "URL" { return .Text { value: doc.url.clone() } }
+        if name == "document" && key == "title" { return .Text { value: doc.title.clone() } }
+    }
+    if receiver is .Element { id } {
+        if key == "namespaceURI" { return .Text { value: "http://www.w3.org/1999/xhtml" } }
+        if key == "checked" { return .Boolean { value: doc.nodes[id].checked } }
+        if key == "open" { return .Boolean { value: doc.nodes[id].expanded } }
+        if key == "disabled" { return .Boolean { value: doc.nodes[id].disabled } }
+        if key == "id" || key == "value" { return .Text { value: attr(doc.nodes[id].attrs, key) } }
+        if key == "className" { return .Text { value: attr(doc.nodes[id].attrs, "class") } }
+        if key == "textContent" {
+            let s = ""
+            for child in doc.nodes[id].children {
+                if doc.nodes[child].tag != "#text" || s.len() + doc.nodes[child].text.len() > 8192 { fail ScriptError {} }
+                s.push(doc.nodes[child].text)
+            }
+            return .Text { value: move s }
+        }
+    }
+    fail ScriptError {}
+}
+
+priv fn js_set_member(mut vm: JsState, mut doc: Document, receiver: JsValue, key: str, value: JsValue) fails { ScriptError } {
+    if receiver is .Canvas { id } {
+        if key != "fillStyle" { fail ScriptError {} }
+        if css_color(std.text.ascii_lower_str(js_text(value)?)) is .Some(c) {
+            doc.nodes[id].fill = (c % 256) * 65536 + (c & 0xff00) + c / 65536
+        }
+        return
+    }
+    if receiver is .Object { id } {
+        js_put(mut vm, id, key, value)?
+        return
+    }
+    let .Element { id } = receiver else { fail ScriptError {} }
+    if doc.nodes[id].inert || hidden_tag(doc.nodes[id].tag) { fail ScriptError {} }
+    if key == "checked" && (doc.nodes[id].checkbox || doc.nodes[id].radio) {
+        set_checked(mut doc, id, js_truth(value))
+        return
+    }
+    if key == "open" && doc.nodes[id].tag == "details" {
+        doc.nodes[id].expanded = js_truth(value)
+        return
+    }
+    let s = js_text(value)?
+    if s.len() > 8192 || doc.storage + s.len() + 1024 > 8388608 { fail ScriptError {} }
+    if key == "className" {
+        for i in 0..doc.nodes[id].attrs.len() {
+            if doc.nodes[id].attrs[i].name == "class" {
+                doc.storage -= doc.nodes[id].attrs[i].value.len()
+                doc.storage += s.len()
+                doc.nodes[id].attrs[i].value = move s
+                return
+            }
+        }
+        if doc.nodes[id].attrs.len() >= 64 { fail ScriptError {} }
+        doc.storage += 133 + s.len()
+        doc.nodes[id].attrs.push(Attribute { name: "class", value: move s })
+        return
+    }
+    if key != "textContent" || void_tag(doc.nodes[id].tag) { fail ScriptError {} }
+    if doc.nodes[id].children.is_empty() {
+        let _child = attach(mut doc, Node { tag: "#text", parent: id, text: move s }) catch {
+            EngineLimit { .. } => { fail ScriptError {} }
+        }
+    } else {
+        let child = doc.nodes[id].children[0]
+        if doc.nodes[id].children.len() != 1 || doc.nodes[child].tag != "#text" { fail ScriptError {} }
+        doc.storage -= doc.nodes[child].text.len()
+        doc.storage += s.len()
+        doc.nodes[child].text = move s
+    }
+}
+
+priv fn js_builtin(mut vm: JsState, mut doc: Document, receiver: JsValue, method: str, args: Vec<JsValue>) -> JsValue fails { ScriptError } {
+    if receiver is .Canvas { id } {
+        if method != "fillRect" && method != "clearRect" { fail ScriptError {} }
+        canvas_rect(mut vm, mut doc, id, method == "clearRect", args)?
+        return .Undefined
+    }
+    if receiver is .Element { id } {
+        if method == "appendChild" && args.len() == 1 {
+            let .Element { id: child } = args[0] else { fail ScriptError {} }
+            if child <= id || !doc.nodes[child].detached || doc.nodes[id].detached ||
+                doc.nodes[id].inert || void_tag(doc.nodes[id].tag) || hidden_tag(doc.nodes[id].tag) { fail ScriptError {} }
+            let parent = id
+            let depth: u64 = 0
+            while parent != 0 {
+                depth += 1
+                if depth >= 128 { fail ScriptError {} }
+                parent = doc.nodes[parent].parent
+            }
+            doc.nodes[child].parent = id
+            doc.nodes[child].detached = false
+            doc.nodes[id].children.push(child)
+            return .Element { id: child }
+        }
+        if method == "getContext" && args.len() == 1 && js_text(args[0])? == "2d" {
+            return canvas_context(mut doc, id)?
+        }
+        if method == "addEventListener" && (args.len() == 2 || args.len() == 3) {
+            let event = js_text(args[0])?
+            if vm.listeners.len() >= 64 || event.len() > 32 || !(args[1] is .Function { .. }) { fail ScriptError {} }
+            let capture = args.len() == 3 && js_truth(args[2])
+            if event == "click" && id > 2 { doc.nodes[id].clickable = true }
+            vm.listeners.push(JsListener { node: id, event: move event, callback: args[1].clone(), capture })
+            return .Undefined
+        }
+    }
+    if receiver is .Response { text } {
+        if method == "text" && args.is_empty() { return js_promise(mut vm, .Some(.Text { value: text.clone() }))? }
+    }
+    if receiver is .Promise { id } {
+        if method == "then" && args.len() == 1 {
+            let promise = js_promise(mut vm, .None)?
+            let destination = vm.promises.len() - 1
+            js_queue(mut vm, args[0], 0, id, destination)?
+            return promise
+        }
+    }
+    let .Host { name } = receiver else { fail ScriptError {} }
+    if name == "document" && args.len() == 1 {
+        if method == "createElement" {
+            let tag = std.text.ascii_lower_str(js_text(args[0])?)
+            if tag != "span" && tag != "div" && tag != "p" && tag != "li" && tag != "strong" { fail ScriptError {} }
+            let id = attach(mut doc, Node { tag: move tag, parent: 0, detached: true }) catch {
+                EngineLimit { .. } => { fail ScriptError {} }
+            }
+            return .Element { id }
+        }
+        if method == "querySelector" || method == "querySelectorAll" || method == "getElementById" {
+            return js_query(mut vm, doc, js_text(args[0])?, method == "querySelectorAll", method == "getElementById")?
+        }
+    }
+    if name == "Object" && method == "create" && args.len() == 1 {
+        let .Object { id } = args[0] else { fail ScriptError {} }
+        return .Object { id: js_object(mut vm, id)? }
+    }
+    if name == "Promise" && method == "resolve" && args.len() == 1 {
+        return js_promise(mut vm, .Some(args[0].clone()))?
+    }
+    if name == "sessionStorage" && !args.is_empty() {
+        let key = js_text(args[0])?
+        if method == "getItem" && args.len() == 1 {
+            let v = js_get(vm, 0, key)?
+            if v is .Undefined { return .Null }
+            return v
+        }
+        if method == "setItem" && args.len() == 2 {
+            js_put(mut vm, 0, key, .Text { value: js_text(args[1])? })?
+            return .Undefined
+        }
+    }
+    if !method.is_empty() || args.is_empty() { fail ScriptError {} }
+    if name == "String" { return .Text { value: js_text(args[0])? } }
+    if name == "Number" { return .Number { value: js_number(args[0])? } }
+    if name == "Boolean" { return .Boolean { value: js_truth(args[0]) } }
+    if name == "queueMicrotask" {
+        js_queue(mut vm, args[0], 0, 0, 0)?
+        return .Undefined
+    }
+    if name == "setTimeout" && args.len() == 2 {
+        let ms = js_number(args[1])?
+        if !(ms >= 0.0 && ms <= 60000.0) { fail ScriptError {} }
+        js_queue(mut vm, args[0], std.perf.now_ns() + ms.to_u64() * 1000000, 0, 0)?
+        return .Undefined
+    }
+    if name == "URL" || name == "Request" || name == "fetch" {
+        let root = "bloodzen://fixture/"
+        if !doc.url.starts_with(root) { fail ScriptError {} }
+        let input = match args[0] {
+            .Request { file } => "bloodzen://fixture/$file",
+            _ => js_text(args[0])?,
+        }
+        if name == "URL" && args.len() == 2 {
+            if js_text(args[1])? != doc.url { fail ScriptError {} }
+        } else if args.len() != 1 || (name == "URL" && !input.starts_with(root)) { fail ScriptError {} }
+        let file = if input.starts_with(root) { input[root.len()..].clone() }
+            else if input.starts_with("./") { input[2..].clone() } else { input.clone() }
+        if !fixture_name(file) { fail ScriptError {} }
+        if name == "URL" { return .Url { file: move file } }
+        if !file.ends_with(".txt") { fail ScriptError {} }
+        if name == "Request" { return .Request { file: move file } }
+        if !doc.policy.connect || vm.requests.len() >= 4 { fail ScriptError {} }
+        let promise = js_promise(mut vm, .None)?
+        vm.requests.push(move file)
+        vm.request_ids.push(vm.promises.len() - 1)
+        return promise
+    }
+    fail ScriptError {}
+}
