@@ -1,0 +1,212 @@
+namespace bloodzen
+
+// Tab folders for one workspace. Folders are single-level named groups that
+// appear between pinned tabs and ungrouped tabs. A tab points to its folder by
+// stable ID. Collapsing a folder hides rows only; the tabs, their pages and
+// pending loads stay alive. This file also builds the visible sidebar row list
+// and turns drops on rows into folder membership and order changes.
+
+// A named tab folder. `collapsed` hides its member rows in the sidebar.
+priv struct TabFolder {
+    id: u64
+    name: str
+    collapsed: bool = false
+}
+
+// Index of a folder by ID, or `folders.len()` when it is missing.
+priv fn folder_index(space: Workspace, id: u64) -> u64 {
+    for i in 0..space.folders.len() {
+        if space.folders[i].id == id { return i }
+    }
+    space.folders.len()
+}
+
+// Folder names must be 1-64 UTF-16 units (the Win32 edit limit), fit profile
+// fields and contain no control characters.
+priv fn valid_folder_name(name: str) -> bool {
+    safe_field(name) && !name.trim().is_empty() && std.sys.utf8_to_utf16_nul(name).len() <= 65
+}
+
+// Remove a folder and ungroup all its tabs without closing them or changing
+// the selected page. Returns false for an unknown folder ID.
+priv fn delete_folder(mut space: Workspace, id: u64) -> bool {
+    let index = folder_index(space, id)
+    if index == space.folders.len() { return false }
+    let _removed = space.folders.try_remove(index)
+    for j in 0..space.tabs.len() {
+        if space.tabs[j].folder == id { space.tabs[j].folder = 0 }
+    }
+    true
+}
+
+// A folder drop target. `index` is the gap among folders (0 is above the
+// first); `line` is the visible sidebar row that shows the insertion line.
+// Keeping the insertion line outside expanded groups, including their
+// children, keeps a whole folder group together.
+@derive(Copy)
+priv struct FolderGap {
+    index: u64
+    line: u64
+}
+
+// Find the folder gap for a drop at a visible sidebar row. Pinned tabs are
+// skipped. Each expanded folder advances the line past the folder and all its
+// member rows, so the drop line never lands inside an expanded group.
+priv fn folder_gap(space: Workspace, row: u64, after: bool) -> FolderGap {
+    let rows = sidebar_rows(space)
+    let line = pinned_count(space)
+    let index: u64 = 0
+    while line < rows.len() && rows[line].tab == 0 {
+        if row < line || (row == line && !after) { break }
+        let folder = rows[line].folder
+        index += 1
+        line += 1
+        while line < rows.len() && rows[line].folder == folder { line += 1 }
+    }
+    FolderGap { index, line }
+}
+
+// Move a folder from its current index into a gap (gaps are counted before
+// removal). Neighbors are swapped, so tab membership stays attached through
+// folder IDs without rewriting any tab. Returns false for an unknown folder,
+// an invalid gap or a move that changes nothing.
+priv fn reorder_folder(mut space: Workspace, id: u64, gap: u64) -> bool {
+    let row = folder_index(space, id)
+    if row == space.folders.len() || gap > space.folders.len() { return false }
+    let target = if gap > row { gap - 1 } else { gap }
+    if target == row { return false }
+    while row != target {
+        let next = if row < target { row + 1 } else { row - 1 }
+        space.folders.swap(row, next)
+        row = next
+    }
+    true
+}
+
+// Move a whole folder and all its member tabs to another workspace without
+// switching to it. Check the destination folder limit (16) and tab capacity
+// (64) before changing either workspace. An emptied source workspace keeps a
+// hidden Blank tab unless the destination already released its own empty view.
+// Return a status message, or an empty string when nothing was valid to move.
+priv fn transfer_folder(mut b: Browser, id: u64, destination: u64) -> str {
+    let src = space_index(b)
+    let dst = b.spaces.len()
+    for i in 0..b.spaces.len() {
+        if b.spaces[i].id == destination { dst = i }
+    }
+    let f = folder_index(b.spaces[src], id)
+    if src == dst || dst == b.spaces.len() || f == b.spaces[src].folders.len() { return "" }
+    if b.spaces[dst].folders.len() >= 16 { return "Destination already has 16 folders." }
+
+    // Check capacity before moving anything. An emptied workspace needs a
+    // blank navigation target unless the destination releases its own.
+    let members: Vec<u64> = []
+    for tab in b.spaces[src].tabs {
+        if tab.folder == id { members.push(tab.id) }
+    }
+    if members.len() == b.spaces[src].tabs.len() && !b.spaces[dst].empty_view && tab_count(b) >= 64 {
+        return "Tab limit reached. Close a tab before moving this workspace’s last tabs."
+    }
+    let .Some(folder) = b.spaces[src].folders.try_remove(f) else { return "" }
+    b.spaces[dst].folders.push(move folder)
+    for member in members {
+        let _notice = move_workspace_tab(mut b, member, dst, id)
+    }
+    "Moved folder to ${b.spaces[dst].name}."
+}
+
+// Create a folder in the active workspace (`id == 0`) or rename an existing
+// one. Enforce a valid name, the 16-folder limit and an existing folder ID.
+// Return a status message, or an empty string on success.
+priv fn name_folder(mut b: Browser, id: u64, input: str) -> str {
+    if !valid_folder_name(input) { return "Enter a folder name (1–64 characters)." }
+    let i = space_index(b)
+    if id == 0 {
+        if b.spaces[i].folders.len() >= 16 { return "Folder limit reached (16 per workspace)." }
+        let key = allocate_id(mut b)
+        b.spaces[i].folders.push(TabFolder { id: key, name: input.trim() })
+    } else {
+        let f = folder_index(b.spaces[i], id)
+        if f == b.spaces[i].folders.len() { return "Folder no longer available." }
+        b.spaces[i].folders[f].name = input.trim()
+    }
+    ""
+}
+
+// One visible sidebar row. A folder header has `tab == 0`, its folder ID and
+// the number of members in `count`; `selected` is true when the selected tab
+// is inside a collapsed folder. Visible rows are rebuilt from live tabs, so
+// hiding a folder never removes a page or changes its navigation state.
+@derive(Copy)
+priv struct SidebarRow {
+    tab: u64 = 0
+    folder: u64 = 0
+    index: u64 = 0
+    selected: bool = false
+    count: u64 = 0
+}
+
+// Build the sidebar's visible rows from live state: pinned tabs first, then one
+// header per folder with expanded member rows below it, then ungrouped tabs.
+// Collapsed folders hide member rows but mark the header selected when the
+// selected tab is inside. Rows disappear while the empty view is active.
+// The order is also the order used for keyboard navigation and drag targets.
+priv fn sidebar_rows(space: Workspace) -> Vec<SidebarRow> {
+    let rows: Vec<SidebarRow> = []
+    let pins = pinned_count(space)
+    for j in 0..pins {
+        let id = space.tabs[j].id
+        rows.push(SidebarRow { tab: id, index: j, selected: id == space.selected })
+    }
+    for f in 0..space.folders.len() {
+        let key = space.folders[f].id
+        let head = rows.len()
+        rows.push(SidebarRow { folder: key, index: f })
+        for j in pins..space.tabs.len() {
+            if space.tabs[j].folder != key { continue }
+            rows[head].count += 1
+            let id = space.tabs[j].id
+            if space.folders[f].collapsed {
+                if id == space.selected { rows[head].selected = true }
+            } else {
+                rows.push(SidebarRow { tab: id, folder: key, index: j, selected: id == space.selected })
+            }
+        }
+    }
+    if !space.empty_view {
+        for j in pins..space.tabs.len() {
+            if space.tabs[j].folder != 0 { continue }
+            let id = space.tabs[j].id
+            rows.push(SidebarRow { tab: id, index: j, selected: id == space.selected })
+        }
+    }
+    rows
+}
+
+// Move a tab to a visible row, or to `rows.len()` for blank list space.
+// Dropping on a folder header moves the tab into that folder (pinning is
+// cleared first, because pinned tabs cannot be folder members). Dropping on a
+// tab inserts before or after it in that tab's group; blank space appends as
+// an ungrouped tab. Return true when order or folder membership changed.
+priv fn drop_tab(mut space: Workspace, id: u64, row: u64, after: bool) -> bool {
+    let rows = sidebar_rows(space)
+    let source = tab_row(space, id)
+    if space.empty_view || source == space.tabs.len() || row > rows.len() { return false }
+    let folder: u64 = 0
+    let gap = space.tabs.len()
+    if row < rows.len() {
+        let target = rows[row]
+        folder = target.folder
+        if target.tab != 0 {
+            gap = target.index
+            if after { gap += 1 }
+        }
+    }
+    if folder != 0 && space.tabs[source].pinned {
+        let _unpin = toggle_tab_pin(mut space, id)
+    }
+    let index = tab_row(space, id)
+    let changed = space.tabs[index].folder != folder
+    space.tabs[index].folder = folder
+    reorder_tab(mut space, id, gap) || changed
+}

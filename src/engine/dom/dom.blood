@@ -1,0 +1,134 @@
+namespace bloodzen
+
+// DOM representation: a tree of nodes stored in a flat Vec, so a node ID is a
+// stable index. Parents always precede their children. Each node keeps its
+// tag, attributes, children, text and parsed flags used by forms, scripts and
+// selection. This file stores data only; parsing is in html/, styling in css/,
+// geometry in layout/ and drawing in ui/.
+
+// Namespace of a node: normal HTML, or inert SVG/MathML content.
+@derive(Copy, Eq)
+priv enum Markup { Html, Svg, Math }
+
+// One DOM node. Stable node IDs are indices. Parents always precede their
+// children. The flags are filled during attachment: inert regions never render
+// or run scripts; checkbox/radio/text_input/control/form describe form widgets;
+// image, media, fill, summary and expanded hold script or interaction state.
+// Tag "#text" marks a text node.
+priv struct Node {
+    markup: Markup = Markup.Html
+    detached: bool = false
+    clickable: bool = false
+    inert: bool = false
+    expanded: bool = false
+    checkbox: bool = false
+    radio: bool = false
+    text_input: bool = false
+    value: str = ""
+    form: u64 = 0
+    control: u64 = 0
+    group: str = ""
+    checked: bool = false
+    disabled: bool = false
+    summary: u64 = 0
+    image: u64 = 0
+    media: u64 = 0
+    fill: u32 = 0
+    tag: str
+    parent: u64
+    attrs: Vec<Attribute> = []
+    children: Vec<u64> = []
+    text: str = ""
+}
+
+// One parsed document: URL, title, nodes, attached resources (raster images
+// and media clips), counters and budget usage. `policy` is the effective
+// content policy after HTTP headers and meta tags.
+priv struct Document {
+    policy: ContentPolicy = ContentPolicy {}
+    clips: Vec<Clip> = []
+    images: Vec<Raster> = []
+    sheets: u64 = 0
+    skipped: u64 = 0
+    url: str
+    title: str = ""
+    nodes: Vec<Node> = []
+    storage: u64 = 0
+    responsive: bool = false
+}
+
+// Append a node and return its stable ID. Limit: 16,384 nodes and 8 MiB of
+// estimated document storage. The parent must already exist. Attachment
+// inherits the parent's namespace and form, parses control flags, links a
+// details element to its first summary, marks inert subtrees and adds the node
+// to its parent's children unless it is detached (for script-created nodes).
+priv fn attach(mut doc: Document, move node: Node) -> u64 fails { EngineLimit } {
+    let id = doc.nodes.len()
+    if id >= 16384 || (id != 0 && node.parent >= id) { fail EngineLimit {} }
+    doc.storage += 512 + node.tag.len() + node.text.len()
+    for pair in node.attrs { doc.storage += 128 + pair.name.len() + pair.value.len() }
+    if doc.storage > 8388608 { fail EngineLimit {} }
+    // The root html node (ID 0) has no parent and no inherited state.
+    if id != 0 {
+        node.markup = doc.nodes[node.parent].markup
+        if node.markup == .Html {
+            if node.tag == "svg" { node.markup = .Svg }
+            if node.tag == "math" { node.markup = .Math }
+        }
+        if node.tag == "details" { node.expanded = has_attr(node.attrs, "open") }
+        node.form = if node.tag == "form" { id } else { doc.nodes[node.parent].form }
+        if node.tag == "input" || node.tag == "button" {
+            let kind = std.text.ascii_lower_str(attr(node.attrs, "type"))
+            node.checkbox = node.tag == "input" && kind == "checkbox"
+            node.radio = node.tag == "input" && kind == "radio"
+            // HTML's default input type is text. Password and other types stay inactive.
+            node.text_input = node.tag == "input" && (kind == "text" || kind.is_empty())
+            if node.radio {
+                node.group = attr(node.attrs, "name")
+                if node.group.len() > 128 { fail EngineLimit {} }
+            }
+            node.checked = has_attr(node.attrs, "checked")
+            node.disabled = has_attr(node.attrs, "disabled")
+            if node.text_input {
+                node.value = initial_field_value(node.attrs)
+                doc.storage += node.value.len()
+                if doc.storage > 8388608 { fail EngineLimit {} }
+            }
+            if node.checkbox || node.radio || node.text_input || node.tag == "button" { node.control = id }
+        }
+        // Only the first direct <summary> controls a <details> element.
+        if node.tag == "summary" && doc.nodes[node.parent].tag == "details" && doc.nodes[node.parent].summary == 0 {
+            doc.nodes[node.parent].summary = id
+        }
+        // Inert subtrees never render or run scripts. Foreign namespaces and
+        // template/object/iframe/noscript/textarea contents stay inert too.
+        node.inert = doc.nodes[node.parent].inert || node.markup != .Html || node.tag == "template" ||
+            node.tag == "object" || node.tag == "iframe" || node.tag == "noscript" || node.tag == "textarea"
+        // Script-created detached nodes join the tree when appended later.
+        if !node.detached { doc.nodes[node.parent].children.push(id) }
+    }
+    doc.nodes.push(move node)
+    id
+}
+
+// Tags whose content is not rendered as normal page content.
+priv fn hidden_tag(tag: str) -> bool {
+    tag == "head" || tag == "style" || tag == "script" || tag == "title" || tag == "meta" ||
+        tag == "link" || tag == "base" || tag == "iframe" || tag == "object" || tag == "template"
+}
+
+// Return 1-6 for h1 to h6, or 0 for any other tag.
+priv fn heading_level(tag: str) -> i32 {
+    if tag.len() == 2 && tag.byte(0) == 104 && tag.byte(1) >= 49 && tag.byte(1) <= 54 {
+        return tag.byte(1).to_i32() - 48
+    }
+    0
+}
+
+// True for tags laid out as blocks by default.
+priv fn block_tag(tag: str) -> bool {
+    if tag == "header" || tag == "footer" || tag == "main" || tag == "section" || tag == "article" ||
+        tag == "aside" || tag == "nav" || tag == "details" || tag == "summary" { return true }
+    tag == "html" || tag == "body" || tag == "form" || tag == "div" || tag == "p" || tag == "ul" ||
+        tag == "ol" || tag == "li" || heading_level(tag) != 0
+}

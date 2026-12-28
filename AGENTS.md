@@ -11,7 +11,7 @@ Owner-approved decisions:
 - Primary development platform: Windows 11 (x86-64).
 - Project license: undecided. Do not choose or add a license for the owner.
 
-Phase 4 is implemented on Windows x64 with Blood 0.0.23. See README.md, docs/PHASE-4.md and docs/research/windows.md for verified commands, profile isolation and limitations. Follow the current milestone in the specifications unless the owner changes it. The owner's final objective is a fully functional general-purpose web browser, not a simulation; current restricted phases are incremental implementations toward that goal. See docs/ROADMAP.md for long-term capabilities and public-web security readiness gates, and docs/COMPATIBILITY.md for the current engine subset.
+The current milestone is Phase 6 networking and isolation prototypes on Windows x64 with Blood 0.0.23. See [the README](README.md) for build commands, [Phase 6](docs/PHASE-6.md) for networking scope, [Phase 4](docs/PHASE-4.md) for profile storage and [Windows verification](docs/research/windows.md) for native smoke tests. Follow the current milestone in the specifications unless the owner changes it. The owner's final objective is a fully functional general-purpose web browser. See docs/ROADMAP.md for long-term capabilities and public-web security readiness gates, and docs/COMPATIBILITY.md for the current engine subset.
 
 ## Working with the owner
 

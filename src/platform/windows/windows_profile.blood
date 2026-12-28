@@ -1,0 +1,104 @@
+namespace bloodzen
+
+// Windows profile storage: open the per-user BloodZen folder with a lock file,
+// read profile.bz through the safe file checks and save it atomically. `Store`
+// holds the open directory and lock handles so only one process writes a
+// profile at a time. Parsing and formatting live in storage/profile.blood.
+
+// Win32 file calls for profile storage: create directory, error code, write and
+// flush, atomic replace and delete.
+priv extern service ProfileFiles {
+    fn mkdir(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW"
+    fn error() -> u32 = "GetLastError"
+    fn write(h: u64, @ptr bytes: [u8], n: u32, @ptr mut count: [u32], overlapped: u64) -> i32 = "WriteFile"
+    fn flush(h: u64) -> i32 = "FlushFileBuffers"
+    fn replace(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn remove(@ptr path: [u16]) -> i32 = "DeleteFileW"
+}
+
+// Open store handles: directory handle, profile lock handle and path to
+// profile.bz. A zero lock means the store is unavailable.
+priv struct Store {
+    directory: u64 = 0
+    lock: u64 = 0
+    path: str = ""
+}
+
+// Close the lock and directory handles when the window closes.
+priv fn release_store(store: Store) needs { Disk } {
+    if store.lock != 0 { release_file(store.lock) }
+    if store.directory != 0 { release_file(store.directory) }
+}
+
+// One writer per local Windows user. The environment supplies the base
+// directory, never a URL or a value read from the profile itself.
+// Open `<base>\BloodZen`, creating the folder if needed (error 183 means it
+// exists). Require a valid root on a fixed drive, verify the folder is a real
+// directory and open `profile.lock` with read/write access and no sharing so
+// only one process holds it. Validate the lock file. Return the Store, or an
+// empty one on failure.
+priv fn open_store(base: str) -> Store needs { Disk, ProfileFiles } {
+    if !valid_root(base) || Disk.drive(std.sys.utf8_to_utf16_nul(base[0..3])) != 3 { return Store {} }
+    let dir = "$base\\BloodZen"
+    let name = std.sys.utf8_to_utf16_nul(dir)
+    if ProfileFiles.mkdir(name, 0) == 0 && ProfileFiles.error() != 183 { return Store {} }
+    let h = Disk.open(name, 128, 3, 0, 3, 0x02200000, 0)
+    if h == std.u64.MAX { return Store {} }
+    if checked_info(h, dir, true).is_none() {
+        release_file(h)
+        return Store {}
+    }
+    let path = "$dir\\profile.lock"
+    let lock = Disk.open(std.sys.utf8_to_utf16_nul(path), 0xc0000000, 0, 0, 4, 0x00200000, 0)
+    if lock == std.u64.MAX || checked_info(lock, path, false).is_none() {
+        if lock != std.u64.MAX { release_file(lock) }
+        release_file(h)
+        return Store {}
+    }
+    Store { directory: h, lock, path: "$dir\\profile.bz" }
+}
+
+// Read and decode the profile file. If it is missing (error 2), return a fresh
+// browser with the current policy. Otherwise open read-only with read sharing,
+// check metadata and size (1..MAX_BODY bytes), read exactly that many bytes,
+// require valid UTF-8 and decode the profile. Any problem fails with
+// BadProfile so the caller keeps defaults and disables saving.
+priv fn read_profile(path: str, p: Policy) -> Browser needs { Disk, ProfileFiles } fails { BadProfile } {
+    let name = std.sys.utf8_to_utf16_nul(path)
+    let h = Disk.open(name, 0x80000000, 1, 0, 3, 0x00200000, 0)
+    if h == std.u64.MAX {
+        if ProfileFiles.error() != 2 { fail BadProfile {} }
+        let fresh = start()
+        fresh.policy = p.clone()
+        return fresh
+    }
+    defer release_file(h)
+    let .Some(info) = checked_info(h, path, false) else { fail BadProfile {} }
+    if info.high != 0 || info.low == 0 || info.low.to_u64() > MAX_BODY { fail BadProfile {} }
+    let bytes = Vec.filled<u8>(info.low.to_u64(), 0)
+    let count: Vec<u32> = [0]
+    if Disk.read(h, mut bytes, info.low, mut count, 0) == 0 || count[0] != info.low { fail BadProfile {} }
+    let s = std.bytes.to_str(bytes) catch { std.Malformed { .. } => { fail BadProfile {} } }
+    decode_profile(s, p)?
+}
+
+// Save the profile atomically. Encode it and check the size, create a unique
+// temp file `profile.bz.<ns>.tmp`, verify metadata, write all bytes, flush to
+// disk and close it. Then replace the real file with MoveFileExW flags 9
+// (REPLACE_EXISTING | WRITE_THROUGH). On any failure delete the temp file and
+// return false.
+priv fn save_profile(path: str, b: Browser) -> bool needs { Disk, ProfileFiles } {
+    let data = encode_profile(b)
+    if data.len() > MAX_BODY { return false }
+    let tmp = "$path.${std.perf.now_ns()}.tmp"
+    let name = std.sys.utf8_to_utf16_nul(tmp)
+    let h = Disk.open(name, 0x40000000, 0, 0, 1, 0x00200000, 0)
+    if h == std.u64.MAX { return false }
+    let count: Vec<u32> = [0]
+    let ok = checked_info(h, tmp, false).is_some() && ProfileFiles.write(h, data, data.len().to_u32(), mut count, 0) != 0 &&
+        count[0].to_u64() == data.len() && ProfileFiles.flush(h) != 0
+    let closed = Disk.close(h)
+    if ok && closed != 0 && ProfileFiles.replace(name, std.sys.utf8_to_utf16_nul(path), 9) != 0 { return true }
+    let _removed = ProfileFiles.remove(name)
+    false
+}

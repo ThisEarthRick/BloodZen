@@ -1,0 +1,58 @@
+namespace bloodzen
+
+// Winsock resolver probe for the localhost smoke check. It starts WSA,
+// resolves "localhost" with getaddrinfo and verifies every returned IPv4
+// address is 127.0.0.1. This is a diagnostic only: it never opens a connection
+// or changes browsing policy.
+
+// Win32 ADDRINFOW structure for getaddrinfo results (fields match the x64 ABI).
+@repr(C)
+@derive(Copy)
+priv struct AddressInfo {
+    flags: i32 = 0
+    family: i32 = 2
+    kind: i32 = 1
+    protocol: i32 = 6
+    length: u64 = 0
+    name: u64 = 0
+    address: u64 = 0
+    next: u64 = 0
+}
+
+// Winsock bindings: WSAStartup, WSACleanup, GetAddrInfoW and FreeAddrInfoW.
+priv extern service Resolver {
+    fn startup(version: u16, @ptr mut data: [u64]) -> i32 = "WSAStartup"
+    fn cleanup() -> i32 = "WSACleanup"
+    fn lookup(@ptr name: [u16], service_name: u64, hints: AddressInfo, @ptr mut out: [u64]) -> i32 = "GetAddrInfoW"
+    fn release(list: u64) = "FreeAddrInfoW"
+}
+
+// Call WSACleanup when the probe scope ends.
+priv fn close_resolver() needs { Resolver } { let _result = Resolver.cleanup() }
+
+// Verify every IPv4 TCP answer. This probe has no user-controlled hostname
+// and never opens a connection or changes the browser's authorization policy.
+// Start Winsock 2.2 (0x0202), resolve "localhost" as an IPv4 TCP name and walk
+// at most 16 answers. For each answer require family AF_INET (2), sockaddr
+// length 16 and the network-order address bytes for 127.0.0.1 (0x0100007f).
+// Free the result list and WSACleanup. Return 0 on success or 50-52 on failure.
+priv fn check_localhost() -> u8 needs { Resolver, std.Unsafe } {
+    let state = Vec.filled<u64>(64, 0)
+    if Resolver.startup(0x0202, mut state) != 0 { return 50 }
+    defer close_resolver()
+    let result: Vec<u64> = [0]
+    if Resolver.lookup(std.sys.utf8_to_utf16_nul("localhost"), 0, AddressInfo {}, mut result) != 0 || result[0] == 0 { return 51 }
+    defer Resolver.release(result[0])
+    let current = result[0]
+    // The OS owns both pointers until FreeAddrInfoW. sockaddr_in has the
+    // family at byte 0 and the network-order IPv4 address at byte 4.
+    for _answer in 0..16 {
+        let item = std.ffi.Ptr.read(std.ffi.Ptr.from_raw<AddressInfo>(current))
+        if item.family != 2 || item.length != 16 || item.address == 0 { return 52 }
+        let addr = std.ffi.Ptr.from_raw<u32>(item.address)
+        if std.ffi.Ptr.read_at(addr, 1) != 0x0100007f { return 52 }
+        if item.next == 0 { return 0 }
+        current = item.next
+    }
+    52
+}

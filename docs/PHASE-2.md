@@ -194,6 +194,8 @@ tests/
 
 Adapt names and namespace layout to verified Blood package conventions. Keep resource modules independent of the browser UI and avoid empty scaffolding.
 
+These paths were the Phase 2 plan. The current tree is in [SPECIFICATIONS section 8](../SPECIFICATIONS.md#8-repository-organization).
+
 ## 8. Verification plan
 
 ### 8.1 Automated tests

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Notebook</title>
+<style>
+body { margin: 24px; color: #2b2525 }
+h1 { color: #8c3c30; margin: 0 0 12px }
+label { display: block; margin: 10px 0 4px }
+input { width: 280px }
+p { margin: 14px 0; line-height: 20px }
+.note { background: #f4ece9; padding: 10px; border: 1px solid #d4c4bf }
+</style>
+</head>
+<body>
+<h1>Notebook</h1>
+<form id="note">
+  <label for="title">Title</label>
+  <input id="title" value="Field notes">
+  <label for="place">Place</label>
+  <input id="place" type="text">
+  <p><button type="reset">Reset</button></p>
+</form>
+<p id="summary" class="note">Start typing.</p>
+<script>
+const title = document.getElementById('title');
+const place = document.getElementById('place');
+const summary = document.getElementById('summary');
+function read() {
+  summary.textContent = 'Title: ' + title.value + ' / Place: ' + place.value + ' (' + (title.value.length % 5) + ')';
+  summary.setAttribute('class', 'note');
+}
+title.addEventListener('input', read);
+place.addEventListener('input', read);
+title.addEventListener('change', () => { summary.textContent = 'Committed \'' + title.value + '\' as ' + title.getAttribute('id'); });
+document.body.addEventListener('reset', () => { setTimeout(read, 0); });
+read();
+</script>
+</body>
+</html>

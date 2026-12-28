@@ -1,0 +1,329 @@
+namespace bloodzen
+
+// Block and inline layout engine. It walks the styled DOM in tree order and
+// builds a Frame: a flat list of drawing fragments with boxes, text, images,
+// input fields and click targets. Text is measured through the `TextMetrics`
+// service in logical 96-DPI pixels. Time, height and memory limits fail with
+// EngineLimit. Nothing here draws to Windows.
+
+// Cursor for one line of inline content: left edge, width, pen x, top y, line
+// height and whether a collapsed space is waiting before the next word.
+@derive(Copy)
+priv struct Line {
+    left: i32 = 0
+    width: i32
+    x: i32 = 0
+    y: i32 = 0
+    height: i32 = 0
+    space: bool = false
+}
+
+// Finish the current line: move y down by its height, reset x and height, and
+// reject pages taller than 4,000,000 logical pixels.
+priv fn flush_line(mut line: Line) fails { EngineLimit } {
+    line.y += line.height
+    if line.y > 4000000 { fail EngineLimit {} }
+    line.x = 0
+    line.height = 0
+    line.space = false
+}
+
+// Lay out text as word fragments. Whitespace collapses: a pending run of
+// spaces adds one space width only when the next word fits on the line. If the
+// next word would pass the line width, flush the line first. Words longer than
+// the line stay whole and overflow horizontally. Each fragment is split at
+// UTF-8 boundaries to at most 2048 bytes for Windows text calls. A right-to-left
+// face places words from the line's right edge.
+priv fn run_text(mut f: Frame, mut line: Line, node: u64, target: u64, style: Style, s: str, deadline: u64) needs { TextMetrics } fails { EngineLimit } {
+    let i: u64 = 0
+    while i < s.len() {
+        if html_space(s.byte(i)) {
+            line.space = true
+            i += 1
+            continue
+        }
+        if std.perf.now_ns() >= deadline { fail EngineLimit {} }
+        let start = i
+        while i < s.len() && !html_space(s.byte(i)) { i += 1 }
+        // A long unbreakable word overflows horizontally. Split only at safe
+        // scalar boundaries for the native text length limit.
+        let at = start
+        while at < i {
+            let end = s.floor_char_boundary(std.num.min(i, at + 2048))
+            let word = s[at..end].clone()
+            let size = TextMetrics.measure(style.face, word, f.dpi)
+            if size.height <= 0 || size.width < 0 || size.width > 1000000 { fail EngineLimit {} }
+            // A collapsed space becomes one measured space width, unless it
+            // falls at the start of a new line.
+            let gap: i32 = 0
+            if line.space && line.x > 0 {
+                let space = TextMetrics.measure(style.face, " ", f.dpi)
+                if space.height <= 0 { fail EngineLimit {} }
+                gap = space.width
+            }
+            if line.space && line.x > 0 && line.x + gap + size.width > line.width {
+                flush_line(mut line)?
+                gap = 0
+            }
+            line.space = false
+            line.x += gap
+            let h = if style.face.line > 0 { style.face.line } else { size.height + 2 }
+            line.height = std.num.max(line.height, h)
+            // A collapsed space between two words in the same target is clickable too.
+            let same_target = target != 0 && !f.items.is_empty() && f.items[f.items.len() - 1].target == target
+            let x = if style.face.rtl { line.left + line.width - line.x - size.width } else { line.left + line.x }
+            add_fragment(mut f, Fragment { node, target, leading_gap: if same_target { gap } else { 0 }, x, y: line.y,
+                width: size.width, height: size.height, text: move word, face: style.face, background: style.background })?
+            line.x += size.width
+            at = end
+        }
+    }
+}
+
+// Place a loaded image inline. Width comes from, in order: line width for a
+// block image with width set; a percent share; explicit width; height scaled to
+// width; or natural width capped to the line. Height keeps the aspect ratio
+// unless set. Wrap to a new line first when needed. Limit 4096 pixels per side.
+priv fn place_image(doc: Document, id: u64, target: u64, style: Style, mut f: Frame, mut line: Line) fails { EngineLimit } {
+    let image = doc.nodes[id].image
+    let size = doc.images[image - 1].size
+    let width = if style.block && style.width >= 0 { line.width }
+        else if style.percent { line.width * style.width / 100 }
+        else if style.width >= 0 { style.width }
+        else if style.height >= 0 { style.height * size.width / size.height }
+        else { std.num.min(size.width, line.width) }
+    let height = if style.height >= 0 { style.height } else { width * size.height / size.width }
+    if width == 0 || height == 0 { return }
+    if width > 4096 || height > 4096 { fail EngineLimit {} }
+    if line.x > 0 && line.x + width > line.width { flush_line(mut line)? }
+    add_fragment(mut f, Fragment { node: id, image, target, x: line.left + line.x, y: line.y, width, height })?
+    line.x += width
+    line.height = std.num.max(line.height, height)
+    line.space = false
+}
+
+// Lay out grid and flex children in equal tracks, row-major order. Grid uses
+// style.columns tracks; flex uses one track per child. Walk visible children
+// only (hidden nodes and blank text are skipped). Each child gets its own line
+// cursor inside its cell; rows are separated by the container's gap and the
+// container grows to the tallest row. Equal tracks, row-major placement.
+priv fn flow_tracks(doc: Document, styles: Vec<Style>, id: u64, target: u64,
+    mut f: Frame, mut inner: Line, deadline: u64) needs { TextMetrics } fails { EngineLimit } {
+    let children: Vec<u64> = []
+    for child in doc.nodes[id].children {
+        if styles[child].hidden { continue }
+        if doc.nodes[child].tag == "#text" && doc.nodes[child].text.trim().is_empty() { continue }
+        children.push(child)
+    }
+    if children.is_empty() { return }
+    let columns = if styles[id].flex { children.len().to_i32() } else { styles[id].columns }
+    let gap = styles[id].gap
+    let available = std.num.max(0, inner.width - gap * (columns - 1))
+    let top = inner.y
+    for i in 0..children.len() {
+        let col = i.to_i32() % columns
+        if i > 0 && col == 0 { top = inner.y + gap }
+        let offset = col * available / columns
+        let width = (col + 1) * available / columns - offset
+        let cell = Line { left: inner.left + offset + col * gap, width, y: top }
+        flow(doc, styles, children[i], target, i + 1, mut f, mut cell, deadline)?
+        flush_line(mut cell)?
+        inner.y = std.num.max(inner.y, cell.y)
+    }
+}
+
+// Single-line text field: white box, 1px border and text clipped inside.
+// Width defaults to min(180, line width), or follows CSS width/percent. Height
+// comes from the space glyph plus padding. Wrap first if the box does not fit.
+// The value is drawn only when the box is wide and tall enough, clipped to the
+// interior with the caret painted separately by the viewport.
+priv fn place_field(doc: Document, id: u64, target: u64, style: Style, mut f: Frame, mut line: Line, deadline: u64) needs { TextMetrics } fails { EngineLimit } {
+    if std.perf.now_ns() >= deadline { fail EngineLimit {} }
+    let available = if line.width > 0 { line.width } else { 1 }
+    let width = if style.percent { line.width * style.width / 100 }
+        else if style.width >= 0 { style.width }
+        else { std.num.min(180, available) }
+    let box_width = if width > 0 { width } else { 1 }
+    let probe = TextMetrics.measure(style.face, " ", f.dpi)
+    if probe.height <= 0 { fail EngineLimit {} }
+    let height = std.num.max(probe.height + 10, style.face.size + 10)
+    if box_width > 4096 || height > 4096 { fail EngineLimit {} }
+    if line.x > 0 && line.x + box_width > line.width { flush_line(mut line)? }
+    let x = line.left + line.x
+    let y = line.y
+    add_fragment(mut f, Fragment { node: id, target, x, y, width: box_width, height, background: 0xffffff, border: 1, edge: 0x3b3839 })?
+    let value = doc.nodes[id].value.clone()
+    if !value.is_empty() && box_width >= 16 && height >= 12 {
+        let measured = TextMetrics.measure(style.face, value, f.dpi)
+        if measured.height <= 0 || measured.width < 0 || measured.width > 1000000 { fail EngineLimit {} }
+        let clip = ClipBox { left: x + 4, top: y + 2, right: x + box_width - 4, bottom: y + height - 2 }
+        let text_width = std.num.min(measured.width, box_width - 12)
+        add_fragment(mut f, Fragment { node: id, target, x: x + 6, y: y + (height - measured.height) / 2, width: text_width,
+            height: measured.height, text: move value, face: style.face, clip })?
+    }
+    line.x += box_width
+    line.height = std.num.max(line.height, height)
+    line.space = false
+}
+
+// Lay out one node and its children into the frame. Text nodes go to run_text.
+// Controls, links, summaries and script-clickable nodes pick a hit target.
+// Block nodes create a box fragment that is filled in after children are
+// measured. Lists add markers, details add markers and children, inputs add a
+// field, checkboxes and radios add glyphs, and images add bitmaps or alt text.
+// Grid and flex containers lay out children in tracks. Vertical margins between
+// adjacent blocks are collapsed. Collapsed details skip their children, and
+// overflow causes clipped content to stop adding height to the parent.
+priv fn flow(doc: Document, styles: Vec<Style>, id: u64, inherited_target: u64, ordinal: u64,
+    mut f: Frame, mut line: Line, deadline: u64) needs { TextMetrics } fails { EngineLimit } {
+    let .Some(style) = styles.get_view(id) else { fail EngineLimit {} }
+    if style.hidden { return }
+    if std.perf.now_ns() >= deadline { fail EngineLimit {} }
+    let tag = doc.nodes[id].tag.clone()
+    if tag == "#text" {
+        let parent = doc.nodes[id].parent
+        let text_style = Style { face: style.face }
+        if !styles[parent].block { text_style.background = styles[parent].background }
+        run_text(mut f, mut line, id, inherited_target, text_style, doc.nodes[id].text, deadline)?
+        return
+    }
+    if tag == "br" {
+        if line.height == 0 { line.height = style.face.size + 2 }
+        flush_line(mut line)?
+        return
+    }
+    // Choose the click target for this node: a details summary targets its
+    // parent details node; enabled controls target themselves; links and
+    // script-clickable nodes target themselves; other nodes inherit the target
+    // of the block that contains them.
+    let parent_id = doc.nodes[id].parent
+    let summary = tag == "summary" && doc.nodes[parent_id].summary == id
+    let control = doc.nodes[id].control
+    let target = if summary { parent_id }
+        else if control != 0 { if doc.nodes[control].disabled || styles[control].hidden { 0 } else { control } }
+        else if tag == "a" && !attr(doc.nodes[id].attrs, "href").is_empty() { id }
+        else if doc.nodes[id].clickable { id }
+        else { inherited_target }
+    let inner = line
+    let index = f.items.len()
+    let before = f.height
+    // Block boxes get their own x, y and width after margins, border, padding,
+    // min/max width, percent width and relative offsets. `inner` is the content
+    // cursor. The empty box fragment is filled in after the children are laid out.
+    if style.block {
+        flush_line(mut line)?
+        let horizontal = 2 * style.border + style.padding.left + style.padding.right
+        let extra = if style.border_box { horizontal } else { 0 }
+        let requested = if style.percent { line.width * style.width / 100 }
+            else if style.width >= 0 { style.width }
+            else { line.width - style.margin.left - style.margin.right - horizontal + extra }
+        let width = std.num.max(0, std.num.max(style.minimum, std.num.min(style.maximum, requested)) - extra)
+        let x = line.left + style.margin.left + (if style.relative { style.left } else { 0 })
+        let y = line.y + style.margin.top + (if style.relative { style.top } else { 0 })
+        add_fragment(mut f, Fragment { node: id, target, x, y, width: width + horizontal, height: 0,
+            background: style.background, border: style.border, edge: style.edge })?
+        inner = Line { left: x + style.border + style.padding.left, y: y + style.border + style.padding.top, width }
+    }
+    // A summary gets an open/closed triangle. A details element without a
+    // summary gets a generated caption and is itself clickable; otherwise its
+    // summary child is laid out first.
+    if summary {
+        let marker = if doc.nodes[parent_id].expanded { "▼ " } else { "▶ " }
+        run_text(mut f, mut inner, id, target, style, marker, deadline)?
+    }
+    if tag == "details" {
+        let label = doc.nodes[id].summary
+        if label == 0 {
+            let caption = if doc.nodes[id].expanded { "▼ Details" } else { "▶ Details" }
+            run_text(mut f, mut inner, id, id, style, caption, deadline)?
+            flush_line(mut inner)?
+        } else {
+            flow(doc, styles, label, id, 0, mut f, mut inner, deadline)?
+        }
+    }
+    // List items get a number inside <ol> or a bullet inside <ul>.
+    if tag == "li" {
+        let marker = if doc.nodes[doc.nodes[id].parent].tag == "ol" { "$ordinal. " } else { "• " }
+        run_text(mut f, mut inner, id, target, style, marker, deadline)?
+    }
+    // Form controls, audio players, checkboxes/radios and images produce
+    // their own fragments. An <img> without a decoded bitmap falls back to its
+    // alt text.
+    if doc.nodes[id].text_input {
+        place_field(doc, id, target, style, mut f, mut inner, deadline)?
+    } else if tag == "audio" && doc.nodes[id].media != 0 {
+        run_text(mut f, mut inner, id, target, style, "▶ Play audio", deadline)?
+    } else if doc.nodes[id].checkbox || doc.nodes[id].radio {
+        let mark = if doc.nodes[id].radio { if doc.nodes[id].checked { "●" } else { "○" } }
+            else if doc.nodes[id].checked { "☑" } else { "☐" }
+        let box = Style { face: style.face }
+        if doc.nodes[id].disabled { box.face.color = 0x808080 }
+        run_text(mut f, mut inner, id, target, box, mark, deadline)?
+    } else if doc.nodes[id].image != 0 {
+        place_image(doc, id, target, style, mut f, mut inner)?
+    } else if tag == "img" {
+        run_text(mut f, mut inner, id, target, style, attr(doc.nodes[id].attrs, "alt"), deadline)?
+    }
+    let number: u64 = 0
+    let previous_margin: i32 = 0
+    let tracks = (style.grid || style.flex) && tag != "details"
+    if tracks { flow_tracks(doc, styles, id, target, mut f, mut inner, deadline)? }
+    for child in doc.nodes[id].children {
+        if tracks || doc.nodes[id].media != 0 || (tag == "canvas" && doc.nodes[id].image != 0) { break }
+        if tag == "details" {
+            if !doc.nodes[id].expanded { break }
+            if child == doc.nodes[id].summary { continue }
+        }
+        if doc.nodes[child].tag == "li" { number += 1 }
+        if styles[child].hidden { continue }
+        // Collapse vertical margins between adjacent block children: when a
+        // block starts a fresh line, remove the smaller of its top margin and
+        // the previous block's bottom margin. Inline content resets the pending margin.
+        if styles[child].block {
+            if inner.height == 0 { inner.y -= std.num.min(previous_margin, styles[child].margin.top) }
+            previous_margin = styles[child].margin.bottom
+        } else if doc.nodes[child].tag != "#text" || !doc.nodes[child].text.trim().is_empty() {
+            previous_margin = 0
+        }
+        flow(doc, styles, child, target, number, mut f, mut inner, deadline)?
+    }
+    // Finish a block box. Its content height is explicit height, or the inner
+    // cursor travel plus borders and padding (border-box keeps explicit height
+    // at least as big as border and padding). Overflow clipping narrows every
+    // descendant clip box and removes clipped children from the parent height.
+    // Then move the outer cursor below the box, including its bottom margin.
+    if style.block {
+        flush_line(mut inner)?
+        let top = f.items[index].y
+        let content = if style.height >= 0 { style.height } else { inner.y - top - style.border - style.padding.top }
+        let vertical = 2 * style.border + style.padding.top + style.padding.bottom
+        let height = if style.height >= 0 && style.border_box { std.num.max(vertical, content) } else { content + vertical }
+        f.items[index].height = height
+        if style.clip {
+            let left = f.items[index].x + style.border
+            let right = f.items[index].x + f.items[index].width - style.border
+            for i in index + 1..f.items.len() {
+                let old = f.items[i].clip
+                f.items[i].clip = ClipBox { left: std.num.max(old.left, left), right: std.num.min(old.right, right),
+                    top: std.num.max(old.top, top + style.border), bottom: std.num.min(old.bottom, top + height - style.border) }
+            }
+            f.height = before
+        }
+        line.y = top + height + style.margin.bottom - (if style.relative { style.top } else { 0 })
+        if line.y > 4000000 { fail EngineLimit {} }
+        f.height = std.num.max(f.height, std.num.max(line.y, top + height))
+    } else { line = inner }
+}
+
+// Entry point for layout. Check the width (0-16,384), DPI (48-768) and that
+// every node has a style. Lay out from the root html node, flush the final line
+// and return the Frame.
+priv fn reflow(doc: Document, styles: Vec<Style>, width: i32, dpi: i32, deadline: u64) -> Frame needs { TextMetrics } fails { EngineLimit } {
+    if width < 0 || width > 16384 || dpi < 48 || dpi > 768 || styles.len() != doc.nodes.len() || styles.is_empty() { fail EngineLimit {} }
+    let frame = Frame { width, dpi }
+    let line = Line { width }
+    flow(doc, styles, 0, 0, 0, mut frame, mut line, deadline)?
+    flush_line(mut line)?
+    frame.height = std.num.max(frame.height, line.y)
+    frame
+}

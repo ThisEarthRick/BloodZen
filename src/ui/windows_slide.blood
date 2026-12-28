@@ -1,0 +1,114 @@
+namespace bloodzen
+
+// Animated sidebar show, hide and overlay transitions. A slide stores its
+// start time and start and end x offsets; a 15 ms timer advances it. Motion
+// follows a smoothstep curve over 180 ms and respects the Windows animation
+// preference.
+
+// Window timer ID and slide duration (180 ms in nanoseconds).
+priv const SLIDE_TIMER: u64 = 2
+priv const SLIDE_NS: u64 = 180000000
+
+// State of one sidebar animation: active flag, target mode, start time, start
+// and end x offsets in device pixels.
+@derive(Copy)
+priv struct SidebarSlide {
+    active: bool = false
+    target: i64 = PINNED
+    start: u64 = 0
+    from_x: i32 = 0
+    to_x: i32 = 0
+}
+
+// Smoothstep has zero velocity at both ends. Elapsed time keeps the duration
+// independent of how many timer messages Windows delivers during a load.
+// Ease linear progress t with t*t*(3-2t) and interpolate between from_x and
+// to_x. Clamp before the start and after the end time.
+priv fn slide_position(slide: SidebarSlide, now: u64) -> i32 {
+    if now <= slide.start { return slide.from_x }
+    let elapsed = now - slide.start
+    if elapsed >= SLIDE_NS { return slide.to_x }
+    let t = elapsed.to_f64() / SLIDE_NS.to_f64()
+    let eased = t * t * (3.0 - 2.0 * t)
+    slide.from_x + ((slide.to_x - slide.from_x).to_f64() * eased).to_i32()
+}
+
+// Layout requests can also arrive from the loader while a slide is moving.
+// Return the current device-pixel offset stored in the workspace label data.
+priv fn slide_offset(w: u64) -> i32 needs { Win32 } {
+    Win32.user_data(Win32.child(w, SPACE_LABEL), -21).to_i32()
+}
+
+// Store the current slide offset so layout calls keep the sidebar in place.
+priv fn remember_offset(w: u64, x: i32) needs { Win32 } {
+    let _previous = Win32.set_data(Win32.child(w, SPACE_LABEL), -21, x.to_i64())
+}
+
+// Move the native controls together without resizing or laying out the page.
+// Do nothing if the offset or window bounds are unavailable.
+priv fn move_sidebar(w: u64, x: i32) -> bool needs { Win32 } {
+    if x == slide_offset(w) { return true }
+    let client = Rect {}
+    let d = Win32.dpi(w).to_i32()
+    if d == 0 || Win32.bounds(w, mut client) == 0 { return false }
+    place_sidebar(w, current_sidebar(w, client.right * 96 / d), client.bottom * 96 / d, d, x)
+}
+
+// Stop the slide timer, clear the active flag and offset, then either lay out
+// the window (when the mode already matches the target) or apply the target
+// sidebar mode.
+priv fn finish_slide(w: u64, mut b: Browser, mut slide: SidebarSlide) -> bool needs { Win32, TextMetrics } {
+    let _stopped = Win32.stop_timer(w, SLIDE_TIMER)
+    slide.active = false
+    remember_offset(w, 0)
+    if sidebar_mode(w) == slide.target { return layout(w) }
+    set_sidebar(w, mut b, slide.target)
+}
+
+// Timer step for a slide: when the duration is over or moving the sidebar
+// fails, finish the slide; otherwise keep running.
+priv fn advance_slide(w: u64, mut b: Browser, mut slide: SidebarSlide) -> bool needs { Win32, TextMetrics } {
+    if !slide.active { return true }
+    let now = std.perf.now_ns()
+    if now - slide.start >= SLIDE_NS || !move_sidebar(w, slide_position(slide, now)) {
+        return finish_slide(w, mut b, mut slide)
+    }
+    true
+}
+
+// Start or reverse a slide to `target`. Return at once if already sliding
+// there or already in that mode. Between PEEK and PINNED, switch mode directly
+// without animation. For hidden transitions, check the Windows client-area
+// animation setting (SPI_GETCLIENTAREAANIMATION), start the 15 ms timer, and if
+// animation is off or setup fails finish at once. When showing from hidden,
+// start offscreen and lay out once. Use PEEK overlay mode during the motion,
+// then record the start offset, target offset (0 or offscreen) and start time.
+// Only pinning or unpinning changes the page width.
+priv fn slide_sidebar(w: u64, mut b: Browser, mut slide: SidebarSlide, target: i64) -> bool needs { Win32, TextMetrics } {
+    let previous = sidebar_mode(w)
+    if slide.active && slide.target == target { return true }
+    if !slide.active && previous == target { return true }
+    if !slide.active && previous != HIDDEN && target != HIDDEN { return set_sidebar(w, mut b, target) }
+    slide.target = target
+    let enabled = Vec.filled<u32>(1, 0)
+    let client = Rect {}
+    let dpi = Win32.dpi(w).to_i32()
+    // SPI_GETCLIENTAREAANIMATION. Skip motion if the preference is unavailable.
+    if Win32.system_option(0x1042, 0, mut enabled, 0) == 0 || enabled[0] == 0 ||
+        dpi == 0 || Win32.bounds(w, mut client) == 0 || Win32.timer(w, SLIDE_TIMER, 15, 0) == 0 {
+        return finish_slide(w, mut b, mut slide)
+    }
+    let offscreen = -pixels(current_sidebar(w, client.right * 96 / dpi), dpi)
+    if previous == HIDDEN {
+        remember_offset(w, offscreen)
+        if !layout(w) { return false }
+    }
+    // Use overlay geometry until the final frame. Only pinning or unpinning
+    // changes the page width, and a reversal starts at the current offset.
+    if !set_sidebar(w, mut b, PEEK) { return false }
+    slide.active = true
+    slide.from_x = slide_offset(w)
+    slide.to_x = if target == HIDDEN { offscreen } else { 0 }
+    slide.start = std.perf.now_ns()
+    true
+}

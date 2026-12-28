@@ -1,0 +1,213 @@
+namespace bloodzen
+
+// Drag and drop for tabs and folders in the sidebar. A drag starts on a tab or
+// folder row, captures the mouse and tracks the pointer across the tab list,
+// workspace list and new-tab button. Drop markers show where the item will go.
+// Dropping reorders within a workspace or moves the item to another workspace.
+
+// Normal hover uses signed row numbers up to 80. Drop markers live outside
+// that range and are cleared before the ordinary hover handler resumes.
+priv const DROP_MARK: i64 = 1000
+
+// One drag: dragged tab or folder ID, source workspace ID, start and current
+// screen positions, moving flag, pinned state, pinned boundary row, source row,
+// whether the tab is inside a folder, and the last auto-scroll time.
+priv struct TabDrag {
+    tab: u64 = 0
+    folder: u64 = 0
+    workspace: u64 = 0
+    start_x: i32 = 0
+    start_y: i32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    moving: bool = false
+    pinned: bool = false
+    boundary: u64 = 0
+    source_row: i64 = 0
+    member: bool = false
+    scroll_at: u64 = 0
+}
+
+// Computed drop location: target control ID (0 = none), row index, hit row,
+// insert-after flag and whether the row is a folder header.
+@derive(Copy)
+priv struct DropTarget {
+    list: i32 = 0
+    row: i32 = 0
+    hit: u64 = 0
+    after: bool = false
+    header: bool = false
+}
+
+// Convert a y position in a list to a drop row. For the workspace list, return
+// the hovered row only. For the tab list, the upper half of a row inserts
+// before it and the lower half inserts after it, clamped to `count`.
+priv fn drop_row(id: i32, y: i32, top: i32, size: i32, count: i32) -> DropTarget {
+    if y < 0 || size <= 0 || top < 0 || count <= 0 { return DropTarget {} }
+    if id == SPACES {
+        let row = top + y / size
+        if row >= count { return DropTarget {} }
+        return DropTarget { list: SPACES, row }
+    }
+    // The upper half of a tab inserts before it, the lower half after it.
+    DropTarget { list: TABS, row: std.num.min(count, top + (y + size / 2) / size) }
+}
+
+// Find the drop target under the drag pointer. Check the tab list, workspace
+// list and new-tab button in order, converting the screen point to each
+// control's client area and skipping points outside. Auto-scroll the tab list
+// near its top or bottom edge, at most once every 210 ms. For tab rows, folders
+// use folder_gap; dragging over a folder header drops onto that folder; rows
+// adjust with group_gap to stay inside the pinned group. Member tabs can drop
+// on the new-tab button to append at the end of the list.
+priv fn drag_target(w: u64, b: Browser, mut drag: TabDrag, scroll: bool) -> DropTarget needs { Win32 } {
+    for id in [TABS, SPACES, NEW_TAB] {
+        let list = Win32.child(w, id)
+        let point = [drag.x, drag.y]
+        let r = Rect {}
+        if Win32.client_xy(list, mut point) == 0 || Win32.bounds(list, mut r) == 0 { continue }
+        let y = point[1]
+        if point[0] < 0 || point[0] >= r.right || y < 0 || y >= r.bottom { continue }
+        // A full list may leave no blank space below the final folder.
+        if id == NEW_TAB && drag.member { return DropTarget { list: NEW_TAB } }
+        if id == NEW_TAB { continue }
+        let count = Win32.send(list, 0x18b, 0, 0).to_i32()
+        let size = Win32.send(list, 0x1a1, 0, 0).to_i32()
+        let top = Win32.send(list, 0x18e, 0, 0).to_i32()
+        let now = std.perf.now_ns()
+        if scroll && now >= drag.scroll_at && size > 0 && top >= 0 {
+            let edge = size / 3
+            let next = if y < edge { top - 1 } else if y >= r.bottom - edge { top + 1 } else { top }
+            if next >= 0 && next < count && next != top {
+                let _scroll = Win32.send(list, 0x197, next.to_u64(), 0)
+                top = Win32.send(list, 0x18e, 0, 0).to_i32()
+                drag.scroll_at = now + 210000000
+            }
+        }
+        let target = drop_row(id, y, top, size, count)
+        if target.list == TABS {
+            let hit = std.num.min(count, top + y / size)
+            target.hit = hit.to_u64()
+            target.after = target.row > hit
+            if drag.folder != 0 {
+                let gap = folder_gap(b.spaces[space_index(b)], target.hit, target.after)
+                return DropTarget { list: TABS, row: gap.line.to_i32(), hit: gap.index }
+            }
+            let kind = if hit < count { Win32.send(list, 0x199, target.hit, 0) } else { 0 }
+            if folder_row(kind) {
+                target.header = true
+                target.row = hit
+            } else if kind != MEMBER_ROW {
+                target.row = group_gap(drag.pinned, drag.boundary, target.row.to_u64()).to_i32()
+            }
+        }
+        return target
+    }
+    DropTarget {}
+}
+
+// Show the drop marker on the target list by storing base + row in its user
+// data (FOLDER_MARK for folder headers, DROP_MARK otherwise). Clear markers on
+// the other lists and repaint only controls whose marker changed.
+priv fn mark_drop(w: u64, target: DropTarget) needs { Win32 } {
+    for id in [TABS, SPACES, NEW_TAB] {
+        let list = Win32.child(w, id)
+        let base = if target.header { FOLDER_MARK } else { DROP_MARK }
+        let marker = if target.list == id { base + target.row.to_i64() } else { 0 }
+        if Win32.user_data(list, -21) != marker {
+            let _old = Win32.set_data(list, -21, marker)
+            repaint(list)
+        }
+    }
+}
+
+// Update the drop target and marker while dragging. Set a no-drop cursor
+// (32648) when there is no target, otherwise a move cursor (32646).
+priv fn track_tab(w: u64, b: Browser, mut drag: TabDrag) needs { Win32 } {
+    let target = drag_target(w, b, mut drag, true)
+    mark_drop(w, target)
+    let _cursor = Win32.set_cursor(Win32.load_cursor(0, if target.list == 0 { 32648 } else { 32646 }))
+}
+
+// Release mouse capture from the tab list, clear drop markers and restore the
+// arrow cursor when the drag moved something, then reset the drag state.
+priv fn cancel_tab_drag(w: u64, mut drag: TabDrag) needs { Win32 } {
+    if Win32.captured() == Win32.child(w, TABS) { let _released = Win32.release_mouse() }
+    if drag.moving {
+        mark_drop(w, DropTarget {})
+        let _cursor = Win32.set_cursor(Win32.load_cursor(0, 32512))
+    }
+    drag = TabDrag {}
+}
+
+// Start a drag from a mouse press on a tab or folder row in the tab panel.
+// Ignore clicks outside rows or on a tab's close strip. Capture the mouse on
+// the list and record the dragged tab or folder, workspace, start position,
+// source row, member and pinned state, and pinned boundary.
+priv fn begin_tab_drag(b: Browser, msg: Message, mut drag: TabDrag) -> bool needs { Win32 } {
+    if b.panel != .Tabs { return false }
+    let hit = list_hit(msg.window, signed_word(msg.data), mouse_y(msg.data))
+    if hit == 0 { return false }
+    let source = (if hit < 0 { -hit } else { hit }) - 1
+    let i = space_index(b)
+    let rows = sidebar_rows(b.spaces[i])
+    if source.to_u64() >= rows.len() { return false }
+    let entry = rows[source.to_u64()]
+    if hit < 0 && entry.tab != 0 { return false }
+    let _old = Win32.capture(msg.window)
+    if Win32.captured() != msg.window { return false }
+    drag = TabDrag { tab: entry.tab, workspace: b.active, start_x: msg.x, start_y: msg.y, source_row: source }
+    if entry.tab == 0 {
+        drag.folder = entry.folder
+    } else {
+        drag.member = entry.folder != 0
+        drag.pinned = b.spaces[i].tabs[entry.index].pinned
+        drag.boundary = pinned_count(b.spaces[i])
+    }
+    true
+}
+
+// Finish a drag on mouse release. Find the final drop target, clear the drag
+// state, then handle the drop. With no movement, focus the tab list and select
+// the source row. Dropping within the tab list reorders tabs or folders and
+// keeps the scroll position; dropping on the workspace list transfers the tab
+// or folder there, updates focus and the window if the selected tab changed.
+priv fn release_tab(w: u64, mut b: Browser, mut drag: TabDrag) -> bool needs { Win32, TextMetrics } {
+    let target = drag_target(w, b, mut drag, false)
+    let folder = drag.folder
+    let id = drag.tab
+    let moving = drag.moving
+    let source = drag.source_row
+    cancel_tab_drag(w, mut drag)
+    let i = space_index(b)
+    if folder == 0 && tab_row(b.spaces[i], id) == b.spaces[i].tabs.len() { return true }
+    if !moving {
+        let _focus = Win32.focus(Win32.child(w, TABS))
+        return act(w, mut b, TABS, source)
+    }
+    if target.list == TABS || target.list == NEW_TAB {
+        let list = Win32.child(w, TABS)
+        let top = Win32.send(list, 0x18e, 0, 0)
+        let hit = if target.list == NEW_TAB { sidebar_rows(b.spaces[i]).len() } else { target.hit }
+        if folder != 0 {
+            if !reorder_folder(mut b.spaces[i], folder, hit) { return true }
+        } else if !drop_tab(mut b.spaces[i], id, hit, target.after) { return true }
+        if !lists(w, b) { return false }
+        if top >= 0 { let _keep = Win32.send(list, 0x197, top.to_u64(), 0) }
+    } else if target.list == SPACES && target.row.to_u64() < b.spaces.len() {
+        let dest = b.spaces[target.row.to_u64()].id
+        let selected = b.spaces[i].selected
+        let notice = if folder != 0 { transfer_folder(mut b, folder, dest) } else { transfer_tab(mut b, id, dest) }
+        if notice.is_empty() { return true }
+        if folder != 0 && folder_index(b.spaces[i], folder) == b.spaces[i].folders.len() &&
+            Win32.user_data(Win32.child(w, NAME), -21) == 2 + folder.to_i64() && !workspace_editor(w, false) { return false }
+        if selected == b.spaces[i].selected {
+            return lists(w, b) && set_text(Win32.child(w, STATUS), notice)
+        }
+        resume_selected(mut b)
+        if !refresh(w, b, notice, false) { return false }
+        redraw(w, mut b)
+        if b.spaces[i].empty_view { focus_address(w) }
+    }
+    true
+}

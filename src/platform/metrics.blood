@@ -1,0 +1,20 @@
+namespace bloodzen
+
+// Platform service for measuring text. Layout calls `TextMetrics.measure` to
+// get the width and height of a text run in logical 96-DPI pixels for a font
+// face at a physical DPI. Windows implements it in windows_paint.blood; tests
+// use the deterministic FixedMetrics service instead.
+
+// Width and height in logical pixels; zero for empty text.
+@repr(C)
+@derive(Copy)
+priv struct Size {
+    width: i32 = 0
+    height: i32 = 0
+}
+
+// Platform service interface for text measurement. Implementations return the
+// size of `text` for `face` (fonts, size, weight, style) at `dpi`.
+priv service TextMetrics {
+    fn measure(face: Face, text: str, dpi: i32) -> Size
+}

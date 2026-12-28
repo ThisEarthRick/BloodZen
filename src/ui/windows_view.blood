@@ -1,0 +1,463 @@
+namespace bloodzen
+
+// Page viewport drawing and input. A Viewport describes the page canvas in
+// device pixels and logical 96-DPI units. `paint` draws a Session's frame into
+// a device context: background, clipped fragments, focus underline and caret.
+// `snapshot` paints into an offscreen bitmap so tabs never keep GDI handles.
+// `page_input` handles keyboard, mouse and wheel input for a page, and
+// `activate_target` shares link, control and media activation between mouse
+// and keyboard. `finish_page` renders a prepared reply before committing it.
+
+// Worker thread for audio playback. Wait on a channel of WAV bytes and play
+// each clip with PlaySound (SND_MEMORY | SND_NODEFAULT). Print a message on
+// invalid data or failed playback. Exit when the channel closes.
+priv fn sound_worker(sounds: std.sync.Channel<Vec<u8>>) needs { WaveOutput, std.sys.Stdio } {
+    loop {
+        let bytes = sounds.recv() catch { std.sync.ChannelClosed { .. } => { return } }
+        // SND_MEMORY | SND_NODEFAULT. Keep the buffer alive through synchronous playback.
+        if !valid_wave(bytes) || WaveOutput.sound(bytes, 0, 6) == 0 {
+            std.sys.Stdio.eprintln("BloodZen could not play the local PCM clip.")
+        }
+    }
+}
+
+// Read the page canvas bounds and DPI into a Viewport. Fail with EngineLimit
+// when the canvas is missing, the DPI is outside 48-768, a side is not positive
+// or is over 8192, or the pixel area is over 16,777,216. Logical size is
+// device pixels * 96 / DPI.
+priv fn viewport(w: u64) -> Viewport needs { Win32 } fails { EngineLimit } {
+    let r = Rect {}
+    let dpi = Win32.dpi(w).to_i32()
+    if Win32.bounds(Win32.child(w, CANVAS), mut r) == 0 || dpi < 48 || dpi > 768 ||
+        r.right <= 0 || r.bottom <= 0 || r.right > 8192 || r.bottom > 8192 ||
+        r.right * r.bottom > 16777216 { fail EngineLimit {} }
+    Viewport { width: r.right, height: r.bottom, dpi, logical_w: r.right * 96 / dpi, logical_h: r.bottom * 96 / dpi }
+}
+
+// Draw one fragment at the current scroll. Image fragments use StretchDIBits
+// with a top-down bitmap and add a video clip's current frame offset. Draw the
+// background box and border edges when set. Text fragments draw with
+// native_run. Return false only when a text run or drawing call fails.
+priv fn paint_fragment(dc: u64, doc: Document, item: Fragment, dpi: i32, scroll: i32) -> bool needs { Win32 } {
+    let left = pixels(item.x, dpi)
+    let top = pixels(item.y - scroll, dpi)
+    let right = pixels(item.x + item.width, dpi)
+    let bottom = pixels(item.y + item.height - scroll, dpi)
+    if item.image != 0 {
+        let index = item.image - 1
+        let media = doc.nodes[item.node].media
+        if media != 0 { index += doc.clips[media - 1].frame }
+        let size = doc.images[index].size
+        let header = BitmapHeader { width: size.width, height: -size.height }
+        return Win32.stretch(dc, left, top, right - left, bottom - top, 0, 0, size.width, size.height,
+            doc.images[index].pixels, header, 0, 0xcc0020) > 0
+    }
+    if item.background != std.u32.MAX && right > left && bottom > top {
+        if !rectangle(dc, Rect { left, top, right, bottom }, item.background) { return false }
+    }
+    if item.border > 0 {
+        let d = std.num.max(1, pixels(item.border, dpi))
+        if !rectangle(dc, Rect { left, top, right, bottom: top + d }, item.edge) ||
+            !rectangle(dc, Rect { left, top: bottom - d, right, bottom }, item.edge) ||
+            !rectangle(dc, Rect { left, top, right: left + d, bottom }, item.edge) ||
+            !rectangle(dc, Rect { left: right - d, top, right, bottom }, item.edge) { return false }
+    }
+    item.text.is_empty() || native_run(dc, dpi, item.face, item.text, true, left, top).height > 0
+}
+
+// Draw the caret at the focused field's caret position after page fragments.
+// Find the input's text or box fragment in the frame, measure the value before
+// the caret with native_run, and draw a dark bar 1 logical pixel wide, clipped
+// to the fragment clip box and viewport. Return false only if measuring fails.
+priv fn paint_caret(dc: u64, session: Session, v: Viewport) -> bool needs { Win32 } {
+    let id = session.focused
+    if id == 0 || id >= session.doc.nodes.len() || !session.doc.nodes[id].text_input { return true }
+    let value = session.doc.nodes[id].value.clone()
+    let caret = value.floor_char_boundary(std.num.min(session.caret, value.len()))
+    let found: i64 = -1
+    for k in 0..session.frame.items.len() {
+        if session.frame.items[k].node != id || session.frame.items[k].target != id { continue }
+        if !session.frame.items[k].text.is_empty() { found = k.to_i64(); break }
+        if session.frame.items[k].background != std.u32.MAX && session.frame.items[k].image == 0 { found = k.to_i64() }
+    }
+    if found < 0 { return true }
+    let at = found.to_u64()
+    let prefix = value[0..caret].clone()
+    let measured = if prefix.is_empty() { Size {} } else { native_run(dc, v.dpi, session.frame.items[at].face, prefix, false, 0, 0) }
+    if !prefix.is_empty() && measured.height <= 0 { return false }
+    let text_item = !session.frame.items[at].text.is_empty()
+    let bar = std.num.max(1, pixels(1, v.dpi))
+    let left = pixels(session.frame.items[at].x, v.dpi) + measured.width
+    let x0 = if text_item { std.num.max(left, pixels(session.frame.items[at].clip.left, v.dpi)) } else { left }
+    let x = if text_item { std.num.min(x0, std.num.max(pixels(session.frame.items[at].clip.left, v.dpi), pixels(session.frame.items[at].clip.right, v.dpi) - bar)) } else { x0 }
+    let top = pixels(session.frame.items[at].y - session.scroll, v.dpi)
+    let bottom = pixels(session.frame.items[at].y + session.frame.items[at].height - session.scroll, v.dpi)
+    if bottom <= top || x < 0 || x + bar > v.width { return true }
+    rectangle(dc, Rect { left: x, top: top + pixels(1, v.dpi), right: x + bar, bottom: bottom - pixels(1, v.dpi) }, 0x0f0d0d)
+}
+
+// Paint the whole viewport into `dc`: white background, then visible fragments
+// (skip clips outside their box). Save and clip the DC when a fragment has a
+// non-default clip box and restore it after each fragment. Stop with false if
+// 250 ms pass or a draw call fails. Underline a focused text or image target
+// and draw the caret at the end.
+priv fn paint(dc: u64, session: Session, v: Viewport) -> bool needs { Win32 } {
+    let scroll = session.scroll
+    let deadline = std.perf.now_ns() + 250000000
+    if Win32.mode(dc, 1) == 0 || !rectangle(dc, Rect { right: v.width, bottom: v.height }, 0xffffff) { return false }
+    for item in session.frame.items {
+        if item.y + item.height <= scroll || pixels(item.y - scroll, v.dpi) >= v.height || item.x >= v.logical_w { continue }
+        let clip = item.clip
+        if item.x >= clip.right || item.x + item.width <= clip.left || item.y >= clip.bottom || item.y + item.height <= clip.top { continue }
+        let saved: i32 = 0
+        if clip.bottom != 4000000 || clip.right != 4000000 || clip.top != 0 || clip.left != 0 {
+            saved = Win32.save_dc(dc)
+            if saved == 0 || Win32.clip_dc(dc, pixels(clip.left, v.dpi), pixels(clip.top - scroll, v.dpi),
+                pixels(clip.right, v.dpi), pixels(clip.bottom - scroll, v.dpi)) == 0 { return false }
+        }
+        if std.perf.now_ns() >= deadline || !paint_fragment(dc, session.doc, item, v.dpi, scroll) { return false }
+        if item.target != 0 && item.target == session.focused && (!item.text.is_empty() || item.image != 0) {
+            let bottom = pixels(item.y + item.height - scroll, v.dpi)
+            let bar = Rect { left: pixels(item.x - item.leading_gap, v.dpi), right: pixels(item.x + item.width, v.dpi),
+                top: bottom - std.num.max(2, pixels(3, v.dpi)), bottom }
+            if !rectangle(dc, bar, 0x006bff) { return false }
+        }
+        if saved != 0 && Win32.restore_dc(dc, saved) == 0 { return false }
+    }
+    if !paint_caret(dc, session, v) { return false }
+    true
+}
+
+// Release a screen device context.
+priv fn release_screen(w: u64, dc: u64) needs { Win32 } {
+    let _released = Win32.release_dc(w, dc)
+}
+
+// No GDI handles live in tabs. Publish only complete frames.
+// Create a memory DC and a viewport-sized bitmap, select it, paint the session
+// into it and restore the old bitmap. Return the bitmap handle (the caller owns
+// it), or 0 after a failed paint, deleting the bitmap.
+priv fn snapshot(w: u64, session: Session, v: Viewport) -> u64 needs { Win32 } {
+    let dc = Win32.screen(w)
+    if dc == 0 { return 0 }
+    defer release_screen(w, dc)
+    let mem = Win32.memory(dc)
+    if mem == 0 { return 0 }
+    defer free_context(mem)
+    let bitmap = Win32.bitmap(dc, v.width, v.height)
+    if bitmap == 0 { return 0 }
+    let old = Win32.select(mem, bitmap)
+    if old == 0 {
+        discard(bitmap)
+        return 0
+    }
+    let ok = paint(mem, session, v)
+    restore(mem, old)
+    if !ok {
+        discard(bitmap)
+        return 0
+    }
+    bitmap
+}
+
+// Render a prepared page reply, then commit it. If the reply has an empty
+// document (text or error), just call accept_reply. Otherwise find the tab
+// matching reply.tab and check it is still preparing this request. Measure and
+// fit the page into the current viewport and memory budget (EngineLimit becomes
+// .Err(.DocumentLimit)), then take a snapshot (0 becomes .Err(.Drawing)). Commit
+// with accept_reply and show the snapshot only when the tab is selected, the
+// reply changed state and the tab has no error; discard it otherwise. Return
+// whether the browser changed.
+priv fn finish_page(w: u64, mut b: Browser, move reply: Completion) -> bool needs { Win32, TextMetrics } {
+    if reply.session.doc.nodes.is_empty() { return accept_reply(mut b, move reply) }
+    for i in 0..b.spaces.len() {
+        for j in 0..b.spaces[i].tabs.len() {
+            if b.spaces[i].tabs[j].id != reply.tab { continue }
+            let pending = b.spaces[i].tabs[j].pending.clone()
+            if pending.id != reply.id || !pending.preparing { return false }
+            let selected = b.active == b.spaces[i].id && b.spaces[i].selected == reply.tab
+            let image: u64 = 0
+            try {
+                let v = viewport(w)?
+                reply.session.scroll = target_scroll(b.spaces[i].tabs[j])
+                fit(mut reply.session, v, used_memory(b), pending.deadline)?
+                image = snapshot(w, reply.session, v)
+                if image == 0 { reply.result = .Err(.Drawing) }
+            } catch { EngineLimit { .. } => reply.result = .Err(.DocumentLimit) }
+            let changed = accept_reply(mut b, move reply)
+            if image != 0 {
+                if selected && changed && b.spaces[i].tabs[j].error.is_empty() {
+                    present(Win32.child(w, CANVAS), image)
+                } else { discard(image) }
+            }
+            return changed
+        }
+    }
+    false
+}
+
+// Repaint the current tab's page canvas. If the tab has no rendered HTML page,
+// clear the canvas. Otherwise fit its session into the viewport using the
+// memory left after other tabs, snapshot it and present it. On failure clear
+// the canvas and show the drawing error in the status line.
+priv fn redraw(w: u64, mut b: Browser) needs { Win32, TextMetrics } {
+    let i = space_index(b)
+    let j = tab_index(b.spaces[i])
+    let child = Win32.child(w, CANVAS)
+    if !rendered(b.spaces[i].tabs[j]) {
+        present(child, 0)
+        return
+    }
+    let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+    let image: u64 = 0
+    try {
+        let v = viewport(w)?
+        fit(mut b.spaces[i].tabs[j].session, v, other, std.perf.now_ns() + PREPARE_NS)?
+        image = snapshot(w, b.spaces[i].tabs[j].session, v)
+    } catch { EngineLimit { .. } => image = 0 }
+    present(child, image)
+    if image == 0 {
+        let _notice = set_text(Win32.child(w, STATUS), explain(.Drawing))
+    }
+}
+
+// Pointer and keyboard activation share navigation policy and control state.
+// Focus the target and put the caret at the end of a text input. A media clip
+// starts audio playback or toggles video. With no target and no scripts, just
+// redraw. Other targets, and links on scripted pages, run the page action and
+// redraw; if a script prevents the action, stop. A link then resolves and opens
+// (a blocked link shows a status message). EngineLimit failures keep the old
+// display and show a status message.
+priv fn activate_target(w: u64, mut b: Browser, v: Viewport, id: u64) needs { Win32, TextMetrics } {
+    let i = space_index(b)
+    let j = tab_index(b.spaces[i])
+    b.spaces[i].tabs[j].session.focused = id
+    b.spaces[i].tabs[j].session.change_pending = false
+    b.spaces[i].tabs[j].session.caret = if id != 0 && id < b.spaces[i].tabs[j].session.doc.nodes.len() &&
+        b.spaces[i].tabs[j].session.doc.nodes[id].text_input { b.spaces[i].tabs[j].session.doc.nodes[id].value.len() } else { 0 }
+    let link = id != 0 && b.spaces[i].tabs[j].session.doc.nodes[id].tag == "a"
+    let scripted = !b.spaces[i].tabs[j].session.scripts.code.is_empty()
+    let media = b.spaces[i].tabs[j].session.doc.nodes[id].media
+    if media != 0 {
+        let index = media - 1
+        if b.spaces[i].tabs[j].session.doc.clips[index].frames == 0 {
+            b.playback = b.spaces[i].tabs[j].session.doc.clips[index].wav.clone()
+        } else {
+            toggle_video(mut b.spaces[i].tabs[j].session.doc.clips[index], std.perf.now_ns())
+        }
+        redraw(w, mut b)
+        return
+    }
+    if id == 0 && !scripted {
+        redraw(w, mut b)
+        return
+    }
+    if !link || scripted {
+        let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+        try {
+            let allowed = run_action(mut b.spaces[i].tabs[j].session, id, v, other, std.perf.now_ns() + 250000000)?
+            redraw(w, mut b)
+            if !allowed { return }
+        } catch { EngineLimit { .. } => {
+            let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept. Check Ctrl+I.")
+            return
+        } }
+    }
+    if link {
+        let href = attr(b.spaces[i].tabs[j].session.doc.nodes[id].attrs, "href")
+        let target = resolve_link(b.policy, b.spaces[i].tabs[j].session.doc.url, href)
+        if !scripted { redraw(w, mut b) }
+        if target is .Some(url) {
+            b.serial += 1
+            begin(mut b.spaces[i].tabs[j], b.policy, b.serial, url, .None)
+            let _updated = refresh(w, b, "", false)
+        } else {
+            let _blocked = set_text(Win32.child(w, STATUS), "Link blocked by local browsing policy.")
+        }
+    }
+}
+
+// Handle page input messages: WM_KEYDOWN, WM_CHAR, WM_LBUTTONDOWN and
+// WM_MOUSEWHEEL. Ctrl+U and Ctrl+I toggle source or document info views.
+// A focused text input handles Enter (commit), printable characters,
+// Backspace/Delete/arrows/Home/End. Escape leaves the field. Tab and Shift+Tab
+// move focus after committing edits. Enter and Space activate controls, and a
+// mouse click hit-tests the frame, focuses and activates. Clicking outside the
+// page or Ctrl+L commits and clears focus. Arrow keys, Page Up/Down, Home/End
+// and the wheel scroll the page. Return true when the input was handled.
+priv fn page_input(w: u64, mut b: Browser, msg: Message) -> bool needs { Win32, TextMetrics } {
+    if msg.kind != 0x100 && msg.kind != 0x102 && msg.kind != 0x201 && msg.kind != 0x20a { return false }
+    let i = space_index(b)
+    let j = tab_index(b.spaces[i])
+    if b.spaces[i].tabs[j].session.doc.nodes.is_empty() { return false }
+    let child = Win32.child(w, CANVAS)
+    if msg.kind == 0x100 && (msg.key == 85 || msg.key == 73) && Win32.key(17) < 0 && !field_ready(b.spaces[i].tabs[j].session) {
+        let info = msg.key == 73
+        let source = !b.spaces[i].tabs[j].source_view || b.spaces[i].tabs[j].info_view != info
+        b.spaces[i].tabs[j].source_view = source
+        b.spaces[i].tabs[j].info_view = info && source
+        let _shown = refresh(w, b, "", true)
+        redraw(w, mut b)
+        let _focus = Win32.focus(if source { Win32.child(w, SOURCE) } else { child })
+        return true
+    }
+    if !rendered(b.spaces[i].tabs[j]) { return false }
+    let address_key = msg.kind == 0x100 && msg.key == 76 && Win32.key(17) < 0
+    if (msg.kind == 0x201 && msg.window != child) || address_key {
+        if b.spaces[i].tabs[j].session.focused != 0 {
+            if b.spaces[i].tabs[j].session.change_pending {
+                let focus_view = viewport(w) catch { EngineLimit { .. } => { return false } }
+                let focus_other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+                try {
+                    let _done = commit_field(mut b.spaces[i].tabs[j].session, focus_view, focus_other, std.perf.now_ns() + 250000000)?
+                } catch { EngineLimit { .. } => {
+                    let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept.")
+                } }
+            }
+            b.spaces[i].tabs[j].session.focused = 0
+            b.spaces[i].tabs[j].session.caret = 0
+            b.spaces[i].tabs[j].session.change_pending = false
+            redraw(w, mut b)
+        }
+        return false
+    }
+    let v = viewport(w) catch { EngineLimit { .. } => { return false } }
+    let scroll = b.spaces[i].tabs[j].session.scroll
+    let keydown = msg.kind == 0x100
+    let page_key = keydown && msg.window == child && Win32.key(17) >= 0
+    let editing = field_ready(b.spaces[i].tabs[j].session)
+    if editing && msg.kind == 0x102 && msg.window == child {
+        // Enter arrives as WM_CHAR 13 and commits the field once.
+        if msg.key == 13 {
+            let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+            try {
+                let _done = commit_field(mut b.spaces[i].tabs[j].session, v, other, std.perf.now_ns() + 250000000)?
+                redraw(w, mut b)
+            } catch { EngineLimit { .. } => {
+                let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept.")
+            } }
+            return true
+        }
+        // Space (32) and other printable BMP characters, excluding surrogates.
+        if (msg.key >= 32 && msg.key < 127) || (msg.key >= 160 && msg.key < 55296) || (msg.key > 57343 && msg.key <= 65535) {
+            let ch = std.text.from_scalar(msg.key.to_u32())
+            let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+            try {
+                let _changed = text_char(mut b.spaces[i].tabs[j].session, ch, v, other, std.perf.now_ns() + 250000000)?
+                redraw(w, mut b)
+            } catch { EngineLimit { .. } => {
+                let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept.")
+            } }
+        }
+        return true
+    }
+    if editing && page_key {
+        // Space and Enter are handled once by their WM_CHAR message below.
+        if msg.key == 32 || msg.key == 13 { return true }
+        let deadline = std.perf.now_ns() + 250000000
+        if msg.key == 8 || msg.key == 46 || msg.key == 37 || msg.key == 39 || msg.key == 36 || msg.key == 35 {
+            let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+            let which = if msg.key == 8 { FieldKey.Backspace }
+                else if msg.key == 46 { FieldKey.Delete }
+                else if msg.key == 37 { FieldKey.Left }
+                else if msg.key == 39 { FieldKey.Right }
+                else if msg.key == 36 { FieldKey.Home }
+                else { FieldKey.End }
+            try {
+                let _changed = text_key(mut b.spaces[i].tabs[j].session, which, v, other, deadline)?
+                redraw(w, mut b)
+            } catch { EngineLimit { .. } => {
+                let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept.")
+            } }
+            return true
+        }
+    }
+    if keydown && msg.key == 117 {
+        if b.spaces[i].tabs[j].session.change_pending {
+            let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+            try {
+                let _done = commit_field(mut b.spaces[i].tabs[j].session, v, other, std.perf.now_ns() + 250000000)?
+            } catch { EngineLimit { .. } => {
+                let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept.")
+            } }
+        }
+        let _focus = Win32.focus(child)
+        b.spaces[i].tabs[j].session.focused = 0
+        b.spaces[i].tabs[j].session.caret = 0
+        b.spaces[i].tabs[j].session.change_pending = false
+        let _first = move_focus(mut b.spaces[i].tabs[j].session, false, v.logical_h)
+        redraw(w, mut b)
+        return true
+    }
+    if page_key && msg.key == 9 {
+        if b.spaces[i].tabs[j].session.change_pending {
+            let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+            try {
+                let _done = commit_field(mut b.spaces[i].tabs[j].session, v, other, std.perf.now_ns() + 250000000)?
+            } catch { EngineLimit { .. } => {
+                let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept.")
+            } }
+        }
+        let moved = move_focus(mut b.spaces[i].tabs[j].session, Win32.key(16) < 0, v.logical_h)
+        redraw(w, mut b)
+        return moved
+    }
+    if msg.kind == 0x201 || (page_key && (msg.key == 13 || msg.key == 32)) {
+        if msg.window != child || msg.data < 0 || Win32.send(child, 0x173, 0, 0) == 0 { return false }
+        let id = b.spaces[i].tabs[j].session.focused
+        if keydown {
+            if id == 0 || (msg.data & 0x40000000) != 0 { return true }
+            if msg.key == 32 && b.spaces[i].tabs[j].session.doc.nodes[id].tag == "a" { return true }
+            if msg.key == 13 && b.spaces[i].tabs[j].session.doc.nodes[id].tag == "input" { return true }
+        } else {
+            let _focus = Win32.focus(child)
+            let x = (msg.data % 65536).to_i32()
+            let y = (msg.data / 65536 % 65536).to_i32()
+            id = hit(b.spaces[i].tabs[j].session.frame, scroll, x, y, v.height)
+            if id == 0 {
+                if b.spaces[i].tabs[j].session.change_pending {
+                    let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+                    try {
+                        let _done = commit_field(mut b.spaces[i].tabs[j].session, v, other, std.perf.now_ns() + 250000000)?
+                    } catch { EngineLimit { .. } => {
+                        let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept.")
+                    } }
+                }
+                b.spaces[i].tabs[j].session.focused = 0
+                b.spaces[i].tabs[j].session.caret = 0
+                b.spaces[i].tabs[j].session.change_pending = false
+                redraw(w, mut b)
+                return true
+            }
+        }
+        if id != b.spaces[i].tabs[j].session.focused {
+            let other = used_memory(b) - retained(b.spaces[i].tabs[j].session)
+            try {
+                let _done = commit_field(mut b.spaces[i].tabs[j].session, v, other, std.perf.now_ns() + 250000000)?
+            } catch { EngineLimit { .. } => {
+                let _notice = set_text(Win32.child(w, STATUS), "Page update failed. Previous display kept.")
+            } }
+        }
+        activate_target(w, mut b, v, id)
+        return true
+    }
+    let target = scroll
+    if msg.kind == 0x20a {
+        let delta = (msg.key / 65536 % 65536).to_i32()
+        let signed = if delta >= 32768 { delta - 65536 } else { delta }
+        target -= signed * 60 / 120
+    } else if msg.window == child || msg.window == Win32.child(w, ADDRESS) || msg.window == w {
+        let step = std.num.max(1, v.logical_h - 32)
+        if msg.key == 33 { target -= step }
+        else if msg.key == 34 { target += step }
+        else if msg.window != child { return false }
+        else if msg.key == 36 { target = 0 }
+        else if msg.key == 35 { target = b.spaces[i].tabs[j].session.frame.height }
+        else if msg.key == 38 { target -= 32 }
+        else if msg.key == 40 { target += 32 }
+        else { return false }
+    } else { return false }
+    scroll_to(mut b.spaces[i].tabs[j].session, v.logical_h, target)
+    redraw(w, mut b)
+    true
+}

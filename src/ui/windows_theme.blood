@@ -1,0 +1,430 @@
+namespace bloodzen
+
+// Custom drawing for owner-drawn controls (WM_DRAWITEM): sidebar rows, tabs,
+// folders, buttons, fields, caption buttons, masthead and status text. Colors
+// are Windows COLORREF values (0x00BBGGRR, red in the low byte). `shell_font`
+// and `lettering` wrap GDI font selection and text drawing; `round_box` and
+// `band` draw simple shapes. Hover, focus, pressed and drop markers come from
+// control user data.
+
+// Row kinds stored in list item data, and the drop-marker base for folder
+// headers.
+priv const FOLDER_ROW: i64 = 2
+priv const FOLDED_ROW: i64 = 3
+priv const MEMBER_ROW: i64 = 4
+priv const FOLDER_MARK: i64 = 2000
+
+// True for an expanded or collapsed folder row kind.
+priv fn folder_row(value: i64) -> bool { value == FOLDER_ROW || value == FOLDED_ROW }
+
+// Hover markers store the row plus one. Tab panels use the negative value for
+// the close strip; other lists reuse the strip as an ordinary hover target.
+// True when the marker equals row+1 or its negative form.
+priv fn list_hover(marker: i64, row: u64) -> bool {
+    let n = row.to_i64() + 1
+    marker == n || marker == -n
+}
+
+// Windows COLORREF stores red in the low byte. Palette: paper (light text),
+// muted text, ink (dark background), surface, rule lines, crimson accent and
+// bright hover accent.
+priv const PAPER: u32 = 0xedf0f2
+priv const MUTED: u32 = 0xa0a3a6
+priv const INK: u32 = 0x0f0d0d
+priv const SURFACE: u32 = 0x1a1717
+priv const RULE: u32 = 0x3b3839
+priv const CRIMSON: u32 = 0x472be5
+priv const BRIGHT: u32 = 0x6852ff
+
+// Win32 DRAWITEMSTRUCT fields for an owner-drawn control: kind, control ID,
+// row, action, state flags, child window, device context, rectangle and item
+// data (`value`).
+@repr(C)
+@derive(Copy)
+priv struct DrawItem {
+    kind: u32
+    id: u32
+    row: u32
+    action: u32
+    state: u32
+    child: u64
+    dc: u64
+    area: Rect
+    value: u64
+}
+
+// Default sidebar width in logical pixels: a quarter of the window, clamped to
+// 204-240.
+priv fn sidebar_width(width: i32) -> i32 { std.num.clamp(width / 4, 204, 240) }
+// Workspace list height: capacity from window height (1-4 rows, clamped to
+// 100 px each above 300 px), times 38 px.
+priv fn workspace_height(height: i32, count: i32) -> i32 {
+    let capacity = std.num.clamp((height - 300) / 100, 1, 4)
+    std.num.clamp(count, 1, capacity) * 38
+}
+
+// Ask Windows to repaint a window (invalidate its whole client area). Do
+// nothing for a null handle.
+priv fn repaint(w: u64) needs { Win32 } {
+    if w != 0 { let _dirty = Win32.invalidate(w, 0, 0) }
+}
+
+// Update hover highlight when the cursor enters or leaves a button. Clear the
+// previous control's hover flag and repaint it, then set the new one if it is
+// a hoverable button. Return the new hovered handle or 0.
+priv fn update_hover(w: u64, old: u64) -> u64 needs { Win32 } {
+    let point = Vec.filled<u64>(1, 0)
+    if Win32.cursor(mut point) == 0 { return old }
+    let target = Win32.at_point(point[0])
+    hover_tabs(w, target, mut point)
+    if target == old { return old }
+    let id = Win32.control_id(target)
+    let button = id == TOGGLE_SIDE || id == BACK || id == FORWARD || id == RELOAD || id == GO || id == CREATE || id == NAME_LABEL ||
+        id == NEW_TAB || id == NEW_FOLDER || id == CLOSE || id == OPEN || id == SHOW_TABS || (id >= STAR && id <= SETTINGS) ||
+        (id >= MINIMIZE && id <= EXIT_WINDOW)
+    let next = if button && Win32.child(w, id) == target { target } else { 0 }
+    if next != old {
+        if old != 0 {
+            let _clear = Win32.set_data(old, -21, 0)
+            repaint(old)
+        }
+        if next != 0 {
+            let _over = Win32.set_data(next, -21, 1)
+            repaint(next)
+            return next
+        }
+    }
+    0
+}
+
+// Create a GDI font from logical 96-DPI height, weight and face name (negative
+// height means character height). The caller must release the font.
+priv fn shell_font(dpi: i32, size: i32, weight: i32, face: str) -> u64 needs { Win32 } {
+    Win32.font(-pixels(size, dpi), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, std.sys.utf8_to_utf16_nul(face))
+}
+
+// Draw single-line text into rectangle `r` with a font, color and DrawText
+// flags (DT_NOPREFIX is always added so `&` stays literal). Use a temporary
+// font and restore the DC afterwards.
+priv fn lettering(dc: u64, d: i32, r: Rect, s: str, size: i32, weight: i32, face: str, color: u32, flags: u32) needs { Win32 } {
+    let font = shell_font(d, size, weight, face)
+    if font == 0 { return }
+    defer discard(font)
+    let old = Win32.select(dc, font)
+    defer restore(dc, old)
+    let _ink = Win32.ink(dc, color)
+    let _transparent = Win32.mode(dc, 1)
+    let bounds = r
+    // DT_NOPREFIX keeps literal ampersands in user names, titles and URLs.
+    let _text = Win32.caption(dc, std.sys.utf8_to_utf16_nul(s), -1, mut bounds, flags + 0x800)
+}
+
+// Fill a solid rectangle with the given color.
+priv fn band(dc: u64, x: i32, y: i32, width: i32, height: i32, color: u32) needs { Win32 } {
+    let _color = Win32.brush_color(dc, color)
+    let _filled = Win32.fill(dc, Rect { left: x, top: y, right: x + width, bottom: y + height }, Win32.stock(18))
+}
+
+// Draw the rounded background and border of the address or name field. The
+// border is crimson when the field has focus, otherwise rule color.
+priv fn field_frame(w: u64, dc: u64, d: i32, id: i32, x: i32, y: i32, width: i32, height: i32) needs { Win32 } {
+    let active = Win32.focused() == Win32.child(w, id)
+    let left = x * d / 96
+    let top = y * d / 96
+    let wide = width * d / 96
+    let tall = height * d / 96
+    let border = if active { CRIMSON } else { RULE }
+    round_box(dc, Rect { left, top, right: left + wide, bottom: top + tall }, pixels(10, d), SURFACE, border)
+}
+
+// Draw a filled rounded rectangle with a 1-pixel outline using a stock brush
+// and pen, then restore both. `radius` is the corner radius.
+priv fn round_box(dc: u64, r: Rect, radius: i32, fill: u32, outline: u32) needs { Win32 } {
+    let brush = Win32.select(dc, Win32.stock(18))
+    let pen = Win32.select(dc, Win32.stock(19))
+    let _fill = Win32.brush_color(dc, fill)
+    let _line = Win32.pen_color(dc, outline)
+    let _drawn = Win32.rounded(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2)
+    restore(dc, pen)
+    restore(dc, brush)
+}
+
+// Draw hints after the native edit has painted. They never enter the input value.
+// Paint "Enter local address", "Folder name" or "Workspace name" into the
+// field's DC and restore the DC state.
+priv fn field_hint(w: u64, supplied: u64, id: u64) needs { Win32 } {
+    let dc = if supplied == 0 { Win32.screen(w) } else { supplied }
+    if dc == 0 { return }
+    defer { if supplied == 0 { let _release = Win32.release_dc(w, dc) } }
+    let saved = Win32.save_dc(dc)
+    if saved == 0 { return }
+    defer { let _done = Win32.restore_dc(dc, saved) }
+    let r = Rect {}
+    if Win32.bounds(w, mut r) == 0 { return }
+    r.left = 2
+    let hint = if id == ADDRESS.to_u64() { "Enter local address" } else if Win32.user_data(w, -21) >= 2 { "Folder name" } else { "Workspace name" }
+    lettering(dc, Win32.dpi(w).to_i32(), r, hint,
+        14, 400, "Segoe UI", MUTED, 0x8024)
+}
+
+// Paint the main window background: dark background plus a rounded surface
+// area for the page, inset by the page margins for pinned or overlay mode.
+// Return 0.
+priv fn paint_shell(w: u64) -> i64 needs { Win32 } {
+    // PAINTSTRUCT occupies 72 bytes on Windows x64.
+    let paint = Vec.filled<u64>(9, 0)
+    let dc = Win32.begin_paint(w, mut paint)
+    defer { let _end = Win32.end_paint(w, paint) }
+    let r = Rect {}
+    let d = Win32.dpi(w).to_i32()
+    if dc == 0 || Win32.bounds(w, mut r) == 0 || d == 0 { return 0 }
+    let width = r.right * 96 / d
+    let height = r.bottom * 96 / d
+    let side = page_left(sidebar_mode(w), current_sidebar(w, width)) - 1
+    band(dc, 0, 0, r.right, r.bottom, INK)
+    round_box(dc, Rect { left: side * d / 96, top: 47 * d / 96, right: (width - 7) * d / 96,
+        bottom: (height - 29) * d / 96 }, pixels(11, d), SURFACE, SURFACE)
+    0
+}
+
+// Paint the sidebar panel: dark base, two divider lines (under the workspace
+// or editor area and above the bottom buttons), and rounded frames behind the
+// address field and, while editing, the name field.
+priv fn paint_sidebar(w: u64, dc: u64, d: i32, r: Rect) needs { Win32 } {
+    // Leave the outer six logical pixels to Windows' resize hit test.
+    let side = (r.right * 96 + d - 1) / d + 6
+    let height = (r.bottom * 96 + d - 1) / d + 36
+    let adding = editing_space(w)
+    let divider = (if adding { 176 } else { 136 }) + space_rows(w, height)
+    let _base = rectangle(dc, r, INK)
+    band(dc, 8 * d / 96, (divider - 6) * d / 96, (side - 28) * d / 96, 1, RULE)
+    band(dc, 8 * d / 96, (height - 81) * d / 96, (side - 28) * d / 96, 1, RULE)
+    field_frame(w, dc, d, ADDRESS, 4, 42, side - 20, 40)
+    if adding { field_frame(w, dc, d, NAME, 4, 122, side - 72, 34) }
+}
+
+// Set text, background and brush colors for an edit or source control (surface
+// background for address, name and source; ink background otherwise) and
+// return the brush handle for Windows to use.
+priv fn control_colors(dc: u64, id: i32) -> i64 needs { Win32 } {
+    let bg = if id == ADDRESS || id == NAME || id == SOURCE { SURFACE } else { INK }
+    let _text = Win32.ink(dc, PAPER)
+    let _bg = Win32.background(dc, bg)
+    let _brush = Win32.brush_color(dc, bg)
+    Win32.stock(18).to_i64()
+}
+
+// The list owns its strings. Query length immediately before LB_GETTEXT,
+// which does not take a capacity. No message pump runs between these calls.
+// Reject empty, negative or over-8192 lengths, copy the UTF-16 text into a
+// buffer of length+1 and convert it to UTF-8. Return empty text on failure.
+priv fn row_text(child: u64, row: u32) -> str needs { Win32 } {
+    if row == std.u32.MAX { return "" }
+    let n = Win32.send(child, 0x18a, row.to_u64(), 0)
+    if n <= 0 || n > 8192 { return "" }
+    let units = Vec.filled<u16>(n.to_u64() + 1, 0)
+    if Win32.list_text(child, 0x189, row.to_u64(), mut units) != n { return "" }
+    std.sys.utf16_slice_to_utf8(units[0..n.to_u64()]) ?? ""
+}
+
+// Draw the page header: a centered 70-pixel brand mark above the title. The
+// title is "BLOODZEN" on the welcome page, or the page heading in Segoe UI
+// Black (46 px, or 34 px on narrow panels).
+priv fn masthead(dc: u64, d: i32, r: Rect, label: str) needs { Win32, Vector } {
+    // The brand mark replaces the earlier dot pattern: one drop of blood over
+    // two ripples, drawn from the same path geometry as assets/brand/bloodzen.svg.
+    let mark = pixels(70, d)
+    let _logo = brand_mark(dc, (r.right - mark) / 2, pixels(6, d), mark)
+    let title_area = Rect { top: 80 * d / 96, right: r.right, bottom: r.bottom }
+    let welcome = label == "Welcome to BloodZen"
+    let size = if !welcome && r.right * 96 / d < 460 { 34 } else { 46 }
+    lettering(dc, d, title_area, if welcome { "BLOODZEN" } else { label },
+        size, 900, "Segoe UI Black", PAPER, 37)
+}
+
+// The window icon and taskbar icon use the brand mark on a dark tile. Failure
+// to create an icon is not fatal; Windows keeps its default window icon.
+// Use brand_icon at 16 and 32 logical pixels (clamped to 16-48 and 32-96),
+// set the small and big icons with WM_SETICON, and destroy replaced icons.
+priv fn install_brand_icons(w: u64) needs { Win32, Vector } {
+    let dpi = Win32.dpi(w).to_i32()
+    if dpi <= 0 { return }
+    let sizes = [std.num.clamp(pixels(16, dpi), 16, 48), std.num.clamp(pixels(32, dpi), 32, 96)]
+    for kind in 0..2 {
+        let icon = brand_icon(sizes[kind])
+        if icon == 0 { continue }
+        let old = Win32.send(w, 0x80, kind, icon.to_i64())
+        if old != 0 { let _destroyed = Win32.destroy_icon(old.to_u64()) }
+    }
+}
+
+// Handle WM_DRAWITEM for every owner-drawn control; return 1 when handled and
+// 0 when the child is missing. Save and restore the DC around the drawing. The
+// sidebar panel and splitter draw themselves. List rows draw rounded
+// backgrounds, icons, labels, close glyphs, drop bars and focus rectangles.
+// Buttons draw glyphs or text with hover, pressed, active and disabled colors.
+priv fn paint_item(w: u64, item: DrawItem) -> i64 needs { Win32, Vector } {
+    let dc = item.dc
+    let id = item.id.to_i32()
+    if item.child == 0 || item.child != Win32.child(w, id) { return 0 }
+    let saved = Win32.save_dc(dc)
+    if saved == 0 { return 0 }
+    defer { let _done = Win32.restore_dc(dc, saved) }
+    let r = item.area
+    let d = Win32.dpi(w).to_i32()
+    if id == SIDE_PANEL {
+        paint_sidebar(w, dc, d, r)
+        return 1
+    }
+    if id == SPLITTER {
+        let _base = rectangle(dc, r, INK)
+        let hot = Win32.captured() == item.child || pointer_over(item.child)
+        let length = pixels(42, d)
+        let grip = Rect { left: r.right / 2 - pixels(1, d), right: r.right / 2 + pixels(2, d),
+            top: (r.bottom - length) / 2, bottom: (r.bottom + length) / 2 }
+        let color = if hot { BRIGHT } else { RULE }
+        round_box(dc, grip, pixels(2, d), color, color)
+        return 1
+    }
+    let list = id == SPACES || id == TABS
+    let pressed = item.state % 2 == 1
+    let disabled = item.state / 4 % 2 == 1
+    let focus = item.state / 16 % 2 == 1
+    let marker = Win32.user_data(item.child, -21)
+    // Drop markers: DROP_MARK on the new-tab button, DROP_MARK + row on a
+    // workspace row, FOLDER_MARK + row on a folder header.
+    let destination = (id == NEW_TAB && marker == DROP_MARK) || (id == SPACES && marker == DROP_MARK + item.row.to_i64()) ||
+        (id == TABS && marker == FOLDER_MARK + item.row.to_i64())
+    let marked = marker == 1
+    let tab = id == TABS && Win32.user_data(w, -21) == SHOW_TABS.to_i64()
+    let folder = tab && folder_row(item.value.to_i64())
+    let over_x = tab && marker == -(item.row.to_i64() + 1)
+    let hover = if list { list_hover(marker, item.row.to_u64()) } else { marked && id != HEADING }
+    let active = Win32.user_data(w, -21) == id.to_i64()
+    let action = id == OPEN
+    let section = id == SHOW_TABS || id == SHOW_HISTORY || id == SETTINGS || id == SHOW_BOOKMARKS
+    let bg = if id == BODY || id == HEADING || id == GO { SURFACE }
+        else if id == EXIT_WINDOW && (hover || pressed) { CRIMSON }
+        else if action { if hover || pressed { BRIGHT } else { INK } }
+        else if destination || (pressed && id != SPACES) || (hover && !disabled) || id == CREATE { SURFACE } else { INK }
+    let curved = id != BODY && id != HEADING && id != GO
+    let _fill = rectangle(dc, r, if curved && !action { INK } else { SURFACE })
+    if curved && (bg != INK || action || focus) {
+        let shape = r
+        if list {
+            shape.top += pixels(1, d)
+            shape.bottom -= pixels(1, d)
+        }
+        round_box(dc, shape, pixels(9, d), bg, if focus || destination { BRIGHT } else { bg })
+    }
+    // Read the row text from the list, or the caption from a button or edit.
+    let label = if list { row_text(item.child, item.row) } else { read_input(item.child) }
+    let edge = std.num.max(2, 2 * d / 96)
+    // Sidebar toggle: a small panel icon, with a crimson bar when shown.
+    if id == TOGGLE_SIDE {
+        let color = if hover || sidebar_mode(w) == PEEK { BRIGHT } else { PAPER }
+        let box = Rect { left: pixels(8, d), top: pixels(11, d), right: pixels(26, d), bottom: pixels(25, d) }
+        round_box(dc, box, pixels(3, d), bg, color)
+        band(dc, pixels(14, d), pixels(12, d), pixels(1, d), pixels(12, d), color)
+        if sidebar_mode(w) != HIDDEN {
+            band(dc, pixels(10, d), pixels(13, d), pixels(3, d), pixels(10, d), CRIMSON)
+        }
+    // Caption buttons use Segoe MDL2 Assets glyphs; "Restore" picks the restore glyph.
+    } else if id >= MINIMIZE && id <= EXIT_WINDOW {
+        let symbol = if id == MINIMIZE { "" } else if id == EXIT_WINDOW { "" }
+            else if label == "Restore" { "" } else { "" }
+        lettering(dc, d, r, symbol, 12, 400, "Segoe MDL2 Assets", if hover { PAPER } else { MUTED }, 37)
+    // List rows: pressed accent bar, hover close glyph, member tree line,
+    // folder or tab icons, selection color and drop indicators.
+    } else if list {
+        if pressed && id == TABS { band(dc, r.left + edge, r.top + pixels(10, d), edge + 1, r.bottom - r.top - pixels(20, d), CRIMSON) }
+        if hover && !folder && tab {
+            let close = Rect { left: r.right - pixels(32, d), top: r.top, right: r.right, bottom: r.bottom }
+            lettering(dc, d, close, "", 12, 400, "Segoe MDL2 Assets", if over_x { BRIGHT } else { PAPER }, 37)
+            r.right = close.left
+        }
+        if tab && item.value == MEMBER_ROW.to_u64() {
+            band(dc, r.left + pixels(19, d), r.top, pixels(1, d), r.bottom - r.top, RULE)
+            r.left += pixels(18, d)
+        }
+        let icon = Rect { left: r.left, top: r.top, right: r.left + 38 * d / 96, bottom: r.bottom }
+        if id == SPACES || Win32.user_data(w, -21) == SHOW_TABS.to_i64() {
+            if id == SPACES {
+                let color = if pressed || destination { BRIGHT } else { MUTED }
+                let x = r.left + pixels(10, d)
+                let y = r.top + pixels(12, d)
+                let stroke = std.num.max(1, pixels(1, d))
+                band(dc, x, y, pixels(8, d), pixels(4, d), color)
+                band(dc, x, y + pixels(2, d), pixels(18, d), pixels(12, d), color)
+                band(dc, x + stroke, y + pixels(2, d) + stroke, pixels(18, d) - stroke * 2, pixels(12, d) - stroke * 2, bg)
+            } else if folder {
+                let folded = item.value == FOLDED_ROW.to_u64()
+                lettering(dc, d, icon, if folded { "" } else { "" }, 11, 400, "Segoe MDL2 Assets", BRIGHT, 37)
+            } else if item.value == 1 {
+                lettering(dc, d, icon, "", 15, 400, "Segoe MDL2 Assets", BRIGHT, 37)
+            } else {
+                lettering(dc, d, icon, "", 16, 400, "Segoe MDL2 Assets", MUTED, 37)
+            }
+            r.left = icon.right
+        } else { r.left += 9 * d / 96 }
+        r.right -= 6 * d / 96
+        lettering(dc, d, r, label, 15, if pressed || folder { 600 } else { 400 }, "Segoe UI", if pressed || folder { PAPER } else { MUTED }, 0x8024)
+        if tab && marker >= DROP_MARK {
+            let gap = marker - DROP_MARK
+            let row = item.row.to_i64()
+            if gap == row || gap == row + 1 {
+                let y = if gap == row { r.top } else { r.bottom - edge }
+                band(dc, item.area.left + edge, y, item.area.right - item.area.left - 2 * edge, edge, BRIGHT)
+            }
+        }
+    // Icon-only buttons: Settings, Bookmark/Unbookmark and new workspace/folder.
+    } else if id == SETTINGS || id == STAR || id == NAME_LABEL {
+        let symbol = if id == SETTINGS { "" } else if id == STAR { if label == "Bookmark" { "" } else { "" } }
+            else if label == "New workspace" { "" } else { "" }
+        lettering(dc, d, r, symbol, if id == SETTINGS || id == STAR { 16 } else { 13 }, 400, "Segoe MDL2 Assets",
+            if hover || active || label == "Unbookmark" { BRIGHT } else { MUTED }, 37)
+    } else if id == NEW_TAB && destination {
+        lettering(dc, d, r, "Move out", 14, 600, "Segoe UI", BRIGHT, 37)
+    } else if id == NEW_TAB && label == "+ New tab" {
+        lettering(dc, d, Rect { right: 38 * d / 96, bottom: r.bottom }, "", 14, 400, "Segoe MDL2 Assets", MUTED, 37)
+        r.left = 38 * d / 96
+        lettering(dc, d, r, "New tab", 15, 400, "Segoe UI", if hover { PAPER } else { MUTED }, 36)
+    } else if id == GO {
+        // Windows system font, Search glyph U+E721. The button retains its Go name.
+        lettering(dc, d, r, "", 13, 400, "Segoe MDL2 Assets", if hover || pressed { BRIGHT } else { CRIMSON }, 37)
+    } else if id == LOCAL_LABEL {
+        let mark = pixels(12, d)
+        let _logo = brand_mark(dc, 0, (r.bottom - mark) / 2, mark)
+        // "LOCAL ONLY" label with a small brand mark.
+        r.left += pixels(16, d)
+        lettering(dc, d, r, label, 13, 700, "Consolas", MUTED, 36)
+    // Masthead uses the brand logo for the heading.
+    } else if id == HEADING && !marked {
+        masthead(dc, d, r, label)
+    // Welcome and About body text in Consolas.
+    } else if id == BODY {
+        lettering(dc, d, r, label, if r.right * 96 / d < 430 { 12 } else { 14 }, 400, "Consolas", MUTED, 17)
+    } else if id == SPACE_LABEL || id == STATUS || id == HEADING {
+        lettering(dc, d, r, label, 13, if id == SPACE_LABEL { 600 } else { 400 }, if id == SPACE_LABEL { "Segoe UI" } else { "Consolas" },
+            if id == HEADING { PAPER } else { MUTED }, if id == HEADING { 0x8025 } else { 0x8024 })
+    } else {
+        let glyph = id == BACK || id == FORWARD || (id == RELOAD && label == "Reload")
+        let text = if id == BACK { "←" } else if id == FORWARD { "→" } else if glyph { "↻" }
+            else if id == OPEN { "+  New tab    Ctrl+T" } else { label.clone() }
+        let color = if disabled { RULE } else if action { if hover || pressed { INK } else { PAPER } }
+            else if active { BRIGHT } else if id == NEW_TAB || id == CREATE { PAPER }
+            else if hover || label == "Stop" || label == "Unbookmark" { BRIGHT } else { MUTED }
+        lettering(dc, d, r, text, if glyph { 22 } else if section { 13 } else { 14 }, if action { 700 } else { 600 },
+            if glyph { "Segoe UI Symbol" } else { "Segoe UI" }, color, 37)
+        if active { band(dc, 0, r.bottom - edge, r.right, edge, CRIMSON) }
+    }
+    if focus && !curved {
+        let a = item.area
+        let color = if action { PAPER } else { BRIGHT }
+        band(dc, a.left, a.top, a.right - a.left, 1, color)
+        band(dc, a.left, a.bottom - 1, a.right - a.left, 1, color)
+        band(dc, a.left, a.top, 1, a.bottom - a.top, color)
+        band(dc, a.right - 1, a.top, 1, a.bottom - a.top, color)
+    }
+    1
+}

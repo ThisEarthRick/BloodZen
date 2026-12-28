@@ -1,0 +1,181 @@
+namespace bloodzen
+
+// Network and CSP tests: chunked framing, web origin parsing, policy
+// intersection, session cookies, cache reuse and deterministic malformed-input
+// fuzzing.
+
+// Chunked responses need one framing header, exact CRLF chunk boundaries and a
+// final empty chunk. Truncated inputs, extra bytes, extensions, bad sizes and
+// trailers are rejected.
+test "chunked responses require unambiguous framing and a final empty trailer" {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked"
+    assert parse_headers(header)?.chunked
+    for extra in ["Content-Length: 0", "Transfer-Encoding: chunked", "Trailer: Foo"] {
+        assert parse_headers("$header\r\n$extra").is_err()
+    }
+    let wire = std.bytes.of_str("3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
+    let bytes = decode_chunks(wire, 5)?
+    assert std.bytes.to_str(bytes)? == "abcde"
+    assert decode_chunks(wire, 4).is_err()
+    for end in 0..wire.len() { assert decode_chunks(wire[0..end], 5).is_err() }
+    for bad in ["0\r\n\r\nX", "G\r\n", "0\r\nX: 1\r\n\r\n", "1;x\r\na\r\n0\r\n\r\n", "FFFFFFFFF\r\n", "\r\n\r\n"] {
+        assert decode_chunks(std.bytes.of_str(bad), 32).is_err()
+    }
+}
+
+// Origin comparison uses canonical lowercase scheme and host and effective
+// ports. Parsing grants no access; authorize still refuses HTTPS, noncanonical
+// ports and hosts, and parent traversal.
+test "web origins compare canonical scheme host and effective port without granting access" {
+    let .Some(a) = web_address("HTTPS://Local.Example/one") else { fail EngineLimit {} }
+    let .Some(b) = web_address("https://local.example:443/two") else { fail EngineLimit {} }
+    assert same_origin(a, b) && a.path == "/one"
+    for url in ["http://local.example:443/", "https://local.example:444/", "https://other.example/"] {
+        let .Some(other) = web_address(url) else { fail EngineLimit {} }
+        assert !same_origin(a, other)
+    }
+    for url in ["https://local.example/a", "https://127.0.0.1:18080/a", "http://127.0.0.1:018080/a", "http://127.0.0.1:18080/a/", "http://user@127.0.0.1:18080/a"] {
+        assert authorize(local_policy(), url).is_err()
+    }
+    let seen: Vec<str> = ["http://127.0.0.1:18080/site/index"]
+    let .Ok(next) = redirect(local_policy(), "next", seen) else { fail EngineLimit {} }
+    assert next == "http://127.0.0.1:18080/site/next"
+    assert redirect(local_policy(), "../next", seen).is_err()
+}
+
+// CSP from headers and meta tags can only remove permissions. Style, script,
+// module, image and fetch permissions turn off together before assets or
+// scripts load.
+test "header and meta policies intersect before asset loading and script execution" {
+    let p = configuration(["--trusted-scripts", "D:\\fixtures"])
+    let h = parse_headers("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nContent-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'\r\nContent-Security-Policy: img-src 'none'")?
+    assert h.policy.sheets && !h.policy.images && !h.policy.styles && !h.policy.connect
+    let r = resource("bloodzen://fixture/test.html", "text/html", std.bytes.of_str("<meta http-equiv='Content-Security-Policy' content=\"style-src 'none'; script-src 'unsafe-inline'\"><link rel=stylesheet href='a.css'><style>p{color:red}</style><script>let i=1;</script><p style='color:red'>test</p><img src='a.png'>"), 0)?
+    r.policy = h.policy
+    let doc = parse_resource(r) { false }?
+    assert !doc.policy.sheets && !doc.policy.scripts && !doc.policy.modules
+    assert script_source(p, doc)?.is_empty()
+    let styles = compute_styles(doc) { false }?
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].tag == "p" { assert styles[i].face.color != 0x0000ff }
+        if doc.nodes[i].tag == "img" { assert asset_url(p, doc, i, .Image).is_none() }
+        if doc.nodes[i].tag == "link" { assert asset_url(p, doc, i, .Sheet).is_none() }
+    }
+    assert (try js_start(mut doc, "fetch('data.txt');", std.u64.MAX)).is_err()
+}
+
+// Only one strict host-only session cookie (Path=/, HttpOnly, SameSite=Strict)
+// is accepted. Missing attributes, extras, insecure flags or duplicate cookies
+// clear it and disable caching.
+test "document cookie requires strict host-only session attributes" {
+    assert session_cookie("theme=light; Path=/; HttpOnly; SameSite=Strict") == "theme=light"
+    for cookie in ["id=a", "id=a; Path=/; HttpOnly; SameSite=None", "id=a; Path=/; HttpOnly; Domain=example", "id=a; Path=/; HttpOnly; SameSite=Strict; Secure", "id=a\r\nx; Path=/; HttpOnly; SameSite=Strict"] {
+        assert session_cookie(cookie).is_empty()
+    }
+    let line = "Set-Cookie: theme=light; Path=/; HttpOnly; SameSite=Strict"
+    let h = parse_headers("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n$line\r\n$line\r\nCache-Control: max-age=60")?
+    assert h.cookie.is_empty() && h.max_age == 0
+}
+
+// A cached asset is reused only when the request has no cookie, the URL and
+// purpose match, the entry is fresh before the deadline and the byte limit
+// allows it. Header blockers clear max-age.
+test "asset reuse requires explicit freshness, matching URL, type and budget" {
+    let header = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Type: text/css\r\nCache-Control: max-age=60"
+    assert parse_for(header,.Sheet)?.max_age == 60
+    assert cache_lifetime("max-age=5") == 5 && cache_lifetime("max-age=5, no-store") == 0
+    for extra in ["Vary: Cookie", "Cache-Control: no-store", "Age: 59", "Set-Cookie: a=b"] {
+        assert parse_for("$header\r\n$extra",.Sheet)?.max_age == 0
+    }
+    let url = "http://127.0.0.1:18080/a.css"
+    let r = resource(url,"text/css",[65],200)?
+    r.reusable_until = 50
+    let cache: Vec<Resource> = [move r]
+    let req = Request { url: url.clone(), tab: 1, id: 1, purpose: .Sheet, deadline: 100 }
+    assert cached_asset(cache,req,49).is_some()
+    assert cached_asset(cache,req,50).is_none()
+    req.cookie = "theme=light"
+    assert cached_asset(cache,req,1).is_none()
+    req.cookie = ""
+    req.limit = 0
+    assert cached_asset(cache,req,1).is_none()
+    req.limit = 1
+    req.purpose = .Image
+    assert cached_asset(cache,req,1).is_none()
+    req.purpose = .Sheet
+    req.url = "http://127.0.0.1:18081/a.css"
+    assert cached_asset(cache,req,1).is_none()
+}
+
+// Linear congruential generator (Park-Miller): deterministic pseudo-random
+// numbers without a library.
+priv fn fuzz_next(state: u64) -> u64 { (state * 48271) % 2147483647 }
+
+// A fixed-seed corpus of 240 malformed strings runs through URL, header, chunk,
+// HTML, CSS and layout code with fixed metrics. Accepted results must stay
+// inside limits and never crash. Every fourth round also adds bytes 255 and 0
+// to check raw invalid UTF-8 input.
+test "deterministic malformed corpus stays bounded for URL, headers, chunks, HTML and CSS" {
+    provide { FixedMetrics } {
+        let p = local_policy()
+        let state: u64 = 20261228
+        let pool = "<>/!-&#=\"' abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\r\n\t;:,{}()[]._*%\\@?|"
+        let checked: u64 = 0
+        for round in 0..240 {
+            state = fuzz_next(state)
+            let length = 8 + state % 180
+            let text = ""
+            for _i in 0..length {
+                state = fuzz_next(state)
+                let at = state % pool.len()
+                text.push(pool[at..at + 1].clone())
+            }
+            if authorize(p, text) is .Ok(.Http { path }) {
+                assert text == "${origin(p)}${path}" && !path.is_empty() && authorize(p, text).is_ok()
+            }
+            let headers = parse_headers("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nX-$text: $text")
+            if headers is .Ok(h) { assert h.status == 200 && h.size <= MAX_BODY && h.media == "text/html" }
+            let chunked = decode_chunks(std.bytes.of_str(text), 48)
+            if chunked is .Ok(body) { assert body.len() <= 48 }
+            let document = try parse_html("bloodzen://fixture/test.html", std.bytes.of_str(text)) { false }
+            if document is .Ok(doc) {
+                checked += 1
+                assert doc.nodes.len() >= 3 && doc.title.len() <= 256
+                let styled = try compute_styles(doc) { false }
+                if styled is .Ok(styles) {
+                    let width = 40 + (state % 280).to_i32()
+                    let frame = try reflow(doc, styles, width, 96, std.u64.MAX)
+                    if frame is .Ok(f) { assert f.width == width && f.items.len() <= 32768 }
+                }
+            }
+            // Raw byte corpus: invalid UTF-8 and NUL must fail without crashing.
+            if round % 4 == 0 {
+                let raw = std.bytes.of_str(text)
+                raw.push(255)
+                raw.push(0)
+                let rejected = try parse_html("bloodzen://fixture/raw.html", raw) { false }
+                assert rejected.is_err()
+                checked += 1
+            }
+        }
+        assert checked >= 60
+    }
+}
+
+// Protocol and markup tokens (carriage return, newline, tab, space, percent,
+// backslash, colon, question mark, hash, at sign, dot-dot, double slash,
+// non-ASCII text and angle brackets) in host, path and header positions are
+// refused by authorize, redirect and header parsing. HTML and CSS parsing
+// never crashes on them.
+test "bounded malformed protocol and markup corpus stays within loader policy" {
+    let p = local_policy()
+    for token in ["\r","\n","\t"," ","%","\\",":","?","#","@","..","//","é","<",">"] {
+        for position in ["a","a/","a/b"] {
+            let path = "/$position${token}b"
+            assert authorize(p, "${origin(p)}$path").is_err()
+            assert redirect(p, path, ["${origin(p)}/start"]).is_err()
+            assert parse_headers("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0${token}1").is_err()
+            let _parsed = try tree("<style>p{color:$token}</style><input $position='$token'><p>$token")
+        }
+    }
+}

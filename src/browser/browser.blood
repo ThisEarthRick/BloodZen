@@ -1,0 +1,179 @@
+namespace bloodzen
+
+// Browser state and workspace/tab operations. `Browser` owns the workspaces,
+// active IDs, limits, library data and launch policy. A `Workspace` owns its
+// tabs, folders and selection. Row positions are only display order; stable
+// IDs identify every workspace, folder and tab. This file has no window or
+// drawing code and makes no direct Windows calls.
+
+// One named group of tabs. `folders` holds single-level tab folders.
+// `empty_view` is true after the last tab closes: the sidebar shows no tabs,
+// but the workspace keeps a hidden Blank page so navigation stays valid.
+priv struct Workspace {
+    folders: Vec<TabFolder> = []
+    // Session-only marker for the replacement tab after the last close.
+    empty_view: bool = false
+    id: u64
+    name: str
+    tabs: Vec<Tab>
+    selected: u64
+}
+
+// All in-memory browser state: workspaces, active workspace ID, the next ID
+// to hand out, profile-backed library, visible side panel, profile notice,
+// launch policy, one serial number for pending loads and the audio clip bytes.
+priv struct Browser {
+    playback: Vec<u8> = []
+    library: Library = Library {}
+    panel: Panel = Panel.Tabs
+    profile_notice: str = ""
+    spaces: Vec<Workspace>
+    active: u64 = 1
+    next_id: u64 = 3
+    serial: u64 = 0
+    policy: Policy = Policy {}
+}
+
+// First-run state: one "Personal" workspace with one selected Welcome tab.
+priv fn start() -> Browser {
+    let tab = make_tab(2, .Welcome)
+    let home = Workspace { id: 1, name: "Personal", tabs: [move tab], selected: 2 }
+    Browser { spaces: [move home] }
+}
+
+// Index of the active workspace, or `spaces.len()` when it is missing.
+// Indices are temporary. Only stable IDs survive changes to display order.
+priv fn space_index(b: Browser) -> u64 {
+    for i in 0..b.spaces.len() {
+        if b.spaces[i].id == b.active { return i }
+    }
+    return b.spaces.len()
+}
+
+// Index of the selected tab in a workspace's stored row order.
+priv fn tab_index(space: Workspace) -> u64 {
+    tab_row(space, space.selected)
+}
+
+// Make the workspace with this ID active. Unknown IDs do nothing.
+priv fn select_space(mut b: Browser, id: u64) {
+    for i in 0..b.spaces.len() {
+        if b.spaces[i].id == id {
+            b.active = id
+            return
+        }
+    }
+}
+
+// Select a tab in a workspace. Unknown IDs do nothing.
+priv fn select_tab(mut space: Workspace, id: u64) {
+    for i in 0..space.tabs.len() {
+        if space.tabs[i].id == id {
+            space.selected = id
+            return
+        }
+    }
+}
+
+// Total number of live tabs across all workspaces.
+priv fn tab_count(b: Browser) -> u64 {
+    let count: u64 = 0
+    for space in b.spaces { count += space.tabs.len() }
+    count
+}
+
+// Largest ID a saved profile may contain. New IDs stay below this bound.
+priv const MAX_SAVED_ID: u64 = 1000000000000
+
+// Return an unused ID and advance the shared counter for workspaces, folders
+// and tabs. After wraparound a restored workspace or tab may still own a low
+// ID, so the loop skips IDs that are still in use.
+priv fn allocate_id(mut b: Browser) -> u64 {
+    loop {
+        if b.next_id > MAX_SAVED_ID { b.next_id = 1 }
+        let id = b.next_id
+        b.next_id += 1
+        let used = false
+        for space in b.spaces {
+            if space.id == id { used = true }
+            for folder in space.folders {
+                if folder.id == id { used = true }
+            }
+            for tab in space.tabs {
+                if tab.id == id { used = true }
+            }
+        }
+        if !used { return id }
+    }
+}
+
+// Create a workspace with a Blank tab and select it. Returns an empty string
+// on success, or a user-facing reason. The name is checked before trimming
+// because the native edit box allows one extra UTF-16 unit to detect overflow.
+// Limits: 64 units per name, 16 workspaces and 64 tabs in total.
+priv fn new_space(mut b: Browser, input: str) -> str {
+    // Check the edit control's overflow unit before trimming the pasted text.
+    if std.sys.utf8_to_utf16_nul(input).len() > 65 { return "Workspace name too long (limit 64 UTF-16 units)." }
+    let name = input.trim()
+    if name.is_empty() { return "Enter a workspace name." }
+    if !safe_field(name) { return "Workspace names cannot include control characters." }
+    if b.spaces.len() >= 16 { return "Workspace limit reached (16)." }
+    if tab_count(b) >= 64 { return "Tab limit reached (64)." }
+    let id = allocate_id(mut b)
+    let selected = allocate_id(mut b)
+    let tab = make_tab(selected, .Blank)
+    b.spaces.push(Workspace { id, name: move name, tabs: [move tab], selected })
+    b.active = id
+    ""
+}
+
+// Keep one valid navigation target even when the sidebar shows no tab.
+priv fn open_sidebar_tab(mut b: Browser) -> str {
+    let i = space_index(b)
+    if !b.spaces[i].empty_view { return new_tab(mut b) }
+    b.spaces[i].empty_view = false
+    ""
+}
+
+// Close the selected tab from the sidebar. If it is the only tab, the
+// workspace keeps a hidden Blank page; opening a tab again reuses it.
+priv fn close_sidebar_tab(mut b: Browser) {
+    let i = space_index(b)
+    if b.spaces[i].empty_view { return }
+    b.spaces[i].empty_view = b.spaces[i].tabs.len() == 1
+    let selected = b.spaces[i].selected
+    close_tab(mut b, selected)
+}
+
+// Add a Blank tab to the active workspace and select it. Returns a message
+// when the 64-tab limit is reached.
+priv fn new_tab(mut b: Browser) -> str {
+    if tab_count(b) >= 64 { return "Tab limit reached (64)." }
+    let i = space_index(b)
+    let id = allocate_id(mut b)
+    b.spaces[i].tabs.push(make_tab(id, .Blank))
+    b.spaces[i].selected = id
+    ""
+}
+
+// Remove a tab by its stable ID. Closing the selected tab selects the next
+// tab in row order, or the previous one when it was last. Closing the only
+// tab creates a fresh Blank tab. Closing a background tab keeps the current
+// selection. Unknown IDs do nothing.
+priv fn close_tab(mut b: Browser, id: u64) {
+    let i = space_index(b)
+    for j in 0..b.spaces[i].tabs.len() {
+        if b.spaces[i].tabs[j].id == id {
+            let _closed = b.spaces[i].tabs.try_remove(j)
+            let count = b.spaces[i].tabs.len()
+            if count == 0 {
+                let _status = new_tab(mut b)
+            } else if b.spaces[i].selected == id {
+                let next = if j < count { j } else { count - 1 }
+                let selected = b.spaces[i].tabs[next].id
+                b.spaces[i].selected = selected
+            }
+            return
+        }
+    }
+}

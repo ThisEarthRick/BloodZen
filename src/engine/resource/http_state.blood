@@ -1,0 +1,52 @@
+namespace bloodzen
+
+// Small state helpers for HTTP responses: one host-only session cookie,
+// explicit cache lifetimes and lookup of reusable assets during page
+// preparation. All state lives only for one page load.
+
+// One host-only session cookie per loading document. No cookie from an asset
+// or redirect can change the request credentials for a subsequent resource.
+// Accept exactly four semicolon parts: name=value, Path=/, HttpOnly and
+// SameSite=Strict. Name and value must pass `segment`, and the name may not
+// start with "__". Return "name=value", or empty text otherwise.
+priv fn session_cookie(value: str) -> str {
+    if value.len() > 512 { return "" }
+    let parts = value.split(";")
+    if parts.len() != 4 { return "" }
+    let pair = parts[0].split("=")
+    if pair.len() != 2 || !segment(pair[0]) || !segment(pair[1]) || pair[0].starts_with("__") { return "" }
+    let path = false
+    let strict = false
+    let hidden = false
+    for i in 1..parts.len() {
+        let key = std.text.ascii_lower_str(parts[i].trim())
+        if key == "path=/" { path = true }
+        if key == "samesite=strict" { strict = true }
+        if key == "httponly" { hidden = true }
+    }
+    if path && strict && hidden { parts[0].clone() } else { "" }
+}
+
+// Only a single, explicit max-age directive qualifies for reuse.
+// Accept `max-age=<digits>` only (any other text yields 0) and clamp to 60 s.
+priv fn cache_lifetime(value: str) -> u64 {
+    if !std.text.ascii_lower_str(value).starts_with("max-age=") { return 0 }
+    let seconds = value[8..].clone()
+    for i in 0..seconds.len() {
+        if !std.text.is_ascii_digit(seconds.byte(i)) { return 0 }
+    }
+    std.num.min(std.num.parse_u64(seconds) ?? 0, 60)
+}
+
+// Exact URL and media type only. Cache entries never outlive page preparation.
+// Require no request cookie, a time before the deadline, an entry with the same
+// URL that is still fresh, an entry that fits the byte limit and an allowed
+// media type.
+priv fn cached_asset(cache: Vec<Resource>, req: Request, now: u64) -> Option<Resource> {
+    if !req.cookie.is_empty() || now >= req.deadline { return .None }
+    for item in cache {
+        if item.url == req.url && now < item.reusable_until && item.bytes.len() <= req.limit &&
+            media_allowed(req.purpose, item.media) { return .Some(item.clone()) }
+    }
+    .None
+}

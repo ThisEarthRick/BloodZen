@@ -1,0 +1,190 @@
+namespace bloodzen
+
+// BloodEngine session entry and pipeline helpers. A `Session` is the engine
+// state for one tab: its HTML `Document`, computed styles and layout `Frame`,
+// scroll and focus state, and trusted fixture scripts. Functions here turn a
+// loaded resource into a document, apply styles and layout, fit viewports and
+// run control actions. They do not draw to Windows or touch browser tabs,
+// history or profile data.
+
+// Upper estimate for retained session data across all open tabs (32 MiB).
+priv const SESSION_BYTES: u64 = 33554432
+
+// Visible page area: pixel size for drawing, 96-DPI logical size for layout,
+// and the window DPI (dots per inch).
+@derive(Copy)
+priv struct Viewport {
+    width: i32
+    height: i32
+    dpi: i32
+    logical_w: i32
+    logical_h: i32
+}
+
+// One loaded document session. `doc`, `styles` and `frame` hold the pipeline
+// result. `scroll`, `focused`, `caret` and `change_pending` hold interaction
+// state. `scripts` holds bounded script state and jobs.
+priv struct Session {
+    scripts: Scripts = Scripts {}
+    doc: Document = Document { url: "" }
+    styles: Vec<Style> = []
+    frame: Frame = Frame {}
+    scroll: i32 = 0
+    focused: u64 = 0
+    caret: u64 = 0
+    change_pending: bool = false
+}
+
+// Estimate bytes retained by a session: document storage, frame fragments
+// and the script reserve.
+priv fn retained(session: Session) -> u64 {
+    session.doc.storage + session.frame.storage + script_reserve(session)
+}
+
+// Reserve 2 MiB for a session that has loaded script code; empty sessions
+// reserve nothing.
+priv fn script_reserve(session: Session) -> u64 {
+    if session.scripts.code.is_empty() { 0 } else { 2097152 }
+}
+
+// Convert a loaded resource into a Document. Only UTF-8 text/html is accepted.
+// Apply the response content policy first, then intersect any
+// <meta http-equiv="content-security-policy"> policies in active HTML. A
+// policy can only restrict permissions further.
+priv fn parse_resource(resource_data: Resource, cancelled: () -> bool) -> Document fails { EngineLimit } {
+    if resource_data.media != "text/html" || resource_data.encoding != "UTF-8" { fail EngineLimit {} }
+    let doc = parse_html(resource_data.url, resource_data.bytes, cancelled)?
+    doc.policy = resource_data.policy
+    for node in doc.nodes {
+        if node.tag == "meta" && !node.inert &&
+            std.text.ascii_lower_str(attr(node.attrs, "http-equiv").trim()) == "content-security-policy" {
+            restrict_content(mut doc.policy, attr(node.attrs, "content"))
+        }
+    }
+    doc
+}
+
+// Compute initial styles and wrap the document in a Session. Mark a document
+// responsive when a linked stylesheet or <style> text mentions @media, so a
+// later viewport width change triggers restyling.
+priv fn style_document(move doc: Document, cancelled: () -> bool) -> Session fails { EngineLimit } {
+    for node in doc.nodes {
+        if (node.tag == "link" || node.tag == "#text") && node.text.contains("@media") { doc.responsive = true }
+    }
+    let styles = compute_styles(doc, cancelled)?
+    Session { doc: move doc, styles: move styles }
+}
+
+// Set the scroll offset, clamped between 0 and the page height minus the
+// viewport height. A short page cannot scroll.
+priv fn scroll_to(mut session: Session, height: i32, target: i32) {
+    session.scroll = std.num.clamp(target, 0, std.num.max(0, session.frame.height - height))
+}
+
+// Move keyboard focus to the next or previous focusable fragment. A control
+// may paint many words, so visit its first visible fragment once. Skip hidden,
+// clipped or zero-size fragments and scroll the target into view. At either
+// end, clear focus so the native dialog manager receives the key. Return true
+// when focus stays in the document.
+priv fn move_focus(mut session: Session, backwards: bool, height: i32) -> bool {
+    let seen = Vec.filled<bool>(session.doc.nodes.len(), false)
+    let next: u64 = 0
+    let y: i32 = 0
+    let bottom: i32 = 0
+    let after = session.focused == 0
+    for f in session.frame.items {
+        if f.target == 0 || seen[f.target] || f.width <= 0 || f.height <= 0 || f.x >= session.frame.width { continue }
+        if f.x >= f.clip.right || f.x + f.width <= f.clip.left || f.y >= f.clip.bottom || f.y + f.height <= f.clip.top { continue }
+        seen[f.target] = true
+        if backwards {
+            if f.target == session.focused { break }
+        } else if !after {
+            after = f.target == session.focused
+            continue
+        }
+        next = f.target
+        y = f.y
+        bottom = y + f.height
+        if !backwards { break }
+    }
+    session.focused = next
+    session.change_pending = false
+    session.caret = if next != 0 && session.doc.nodes[next].text_input { session.doc.nodes[next].value.len() } else { 0 }
+    if next == 0 { return false }
+    if y < session.scroll || bottom > session.scroll + height {
+        scroll_to(mut session, height, y)
+    }
+    true
+}
+
+// Recompute the display list for a viewport. If `restyle` is true, re-resolve
+// styles at the viewport's logical width first (used for responsive pages);
+// otherwise reuse the current styles. Reject the layout if it would push total
+// retained memory over SESSION_BYTES. Clamp scroll to the new page height.
+priv fn rebuild_frame(mut session: Session, v: Viewport, used: u64, deadline: u64, restyle: bool) needs { TextMetrics } fails { EngineLimit } {
+    let styles: Vec<Style> = []
+    let next = if restyle {
+        styles = styles_at(session.doc, v.logical_w) { std.perf.now_ns() >= deadline }?
+        reflow(session.doc, styles, v.logical_w, v.dpi, deadline)?
+    } else { reflow(session.doc, session.styles, v.logical_w, v.dpi, deadline)? }
+    if used + session.doc.storage + next.storage + script_reserve(session) > SESSION_BYTES { fail EngineLimit {} }
+    if restyle { session.styles = move styles }
+    session.frame = move next
+    let top = session.scroll
+    scroll_to(mut session, v.logical_h, top)
+}
+
+// Activate a control. Trusted scripts run their event handler; without scripts
+// the engine toggles details, checkboxes and radios, or resets a form. If the
+// handler fails, `errdefer` restores the previous document, so a partial DOM
+// change is never published. Rebuild layout after a successful action and
+// return whether the action was allowed.
+priv fn run_action(mut s: Session, id: u64, v: Viewport, used: u64, deadline: u64) -> bool needs { TextMetrics } fails { EngineLimit } {
+    if id >= s.doc.nodes.len() || s.doc.nodes[id].disabled { fail EngineLimit {} }
+    let previous = s.doc.clone()
+    errdefer s.doc = move previous
+    errdefer s.scripts.failed = !s.scripts.code.is_empty() || s.scripts.failed
+    let allowed = if !s.scripts.code.is_empty() && !s.scripts.failed {
+        script_action(mut s.scripts, mut s.doc, id, std.perf.now_ns(), deadline) catch {
+            ScriptError { .. } => { fail EngineLimit {} }
+        }
+    } else {
+        if id == 0 { return false }
+        if s.doc.nodes[id].tag == "details" { s.doc.nodes[id].expanded = !s.doc.nodes[id].expanded }
+        else if s.doc.nodes[id].checkbox || s.doc.nodes[id].radio {
+            let checked = s.doc.nodes[id].radio || !s.doc.nodes[id].checked
+            set_checked(mut s.doc, id, checked)
+        } else if s.doc.nodes[id].tag == "button" && attr(s.doc.nodes[id].attrs, "type") == "reset" {
+            let form = s.doc.nodes[id].form
+            reset_form(mut s.doc, form)
+        }
+        true
+    }
+    if !allowed && id != 0 && (s.doc.nodes[id].checkbox || s.doc.nodes[id].radio) {
+        for i in 0..previous.nodes.len() {
+            if i == id || same_group(previous.nodes[id], previous.nodes[i]) { s.doc.nodes[i].checked = previous.nodes[i].checked }
+        }
+    }
+    rebuild_frame(mut s, v, used, deadline, true)?
+    allowed
+}
+
+// Activate a user control by node ID. Accept an enabled checkbox, radio, text
+// input, button or details element; other nodes are rejected with EngineLimit.
+priv fn toggle_control(mut session: Session, id: u64, v: Viewport, used: u64, deadline: u64) needs { TextMetrics } fails { EngineLimit } {
+    if id >= session.doc.nodes.len() || session.doc.nodes[id].disabled ||
+        (session.doc.nodes[id].control == 0 && session.doc.nodes[id].tag != "details") { fail EngineLimit {} }
+    let _allowed = run_action(mut session, id, v, used, deadline)?
+}
+
+// Make the display list match the viewport. Reflow only when the frame is
+// empty or the logical width or DPI changed. Responsive documents also restyle.
+// Then clamp the scroll offset for the current viewport height.
+priv fn fit(mut session: Session, v: Viewport, used: u64, deadline: u64) needs { TextMetrics } fails { EngineLimit } {
+    if session.frame.items.is_empty() || session.frame.width != v.logical_w || session.frame.dpi != v.dpi {
+        let responsive = session.doc.responsive
+        rebuild_frame(mut session, v, used, deadline, responsive)?
+    }
+    let top = session.scroll
+    scroll_to(mut session, v.logical_h, top)
+}

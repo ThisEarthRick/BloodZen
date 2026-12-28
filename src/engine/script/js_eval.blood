@@ -1,0 +1,215 @@
+namespace bloodzen
+
+// Tree-walking interpreter. `js_eval` executes one syntax node in an
+// environment, `js_invoke` calls a function with a new local environment, and
+// `js_read_name` resolves literals and host built-ins. Every evaluation checks
+// depth (48), step count (20,000) and the deadline, so a bad script cannot run
+// forever.
+
+// Call a function: make a local environment under the closure scope, bind the
+// declared parameters (missing arguments are undefined), evaluate the body and
+// return its result, or undefined when there was no return. A break or continue
+// that escapes a function body fails.
+priv fn js_invoke(code: Vec<JsExpr>, mut vm: JsState, mut doc: Document, fn_value: JsValue,
+    args: Vec<JsValue>, depth: u64) -> JsValue fails { ScriptError } {
+    let .Function { body, scope } = fn_value else { fail ScriptError {} }
+    let local = js_object(mut vm, scope)?
+    let last = code[body].args.len() - 1
+    for i in 0..last {
+        let name = code[code[body].args[i]].text.clone()
+        let value = if i < args.len() { args[i].clone() } else { JsValue.Undefined }
+        js_define(mut vm, local, name, value, false)?
+    }
+    let _ignored = js_eval(code, mut vm, mut doc, local, code[body].args[last], depth + 1)?
+    if vm.breaking || vm.continuing { fail ScriptError {} }
+    if !vm.returning { return .Undefined }
+    vm.returning = false
+    vm.result.clone()
+}
+
+// Resolve an identifier: literals (true, false, null, undefined), then local
+// and outer bindings, then known host names (document, Object, Promise,
+// sessionStorage, String, Number, Boolean, queueMicrotask, setTimeout, fetch).
+// Unknown names fail.
+priv fn js_read_name(vm: JsState, scope: u64, name: str) -> JsValue fails { ScriptError } {
+    if name == "true" || name == "false" { return .Boolean { value: name == "true" } }
+    if name == "null" { return .Null }
+    if name == "undefined" { return .Undefined }
+    if js_owner(vm, scope, name)?.is_some() { return js_get(vm, scope, name)? }
+    for builtin in ["document", "Object", "Promise", "sessionStorage", "String", "Number", "Boolean", "queueMicrotask", "setTimeout", "fetch"] {
+        if name == builtin { return .Host { name: name.clone() } }
+    }
+    fail ScriptError {}
+}
+
+// Evaluate syntax node `id` and return its value. Count a step and enforce the
+// depth, step and time limits. Supports blocks, names, constructors, literals,
+// functions, objects, if, while, for, break, continue, try/catch, assignment,
+// calls, member/index access, declarations, return/throw, unary operators and
+// short-circuit && and ||.
+priv fn js_eval(code: Vec<JsExpr>, mut vm: JsState, mut doc: Document,
+    scope: u64, id: u64, depth: u64) -> JsValue fails { ScriptError } {
+    vm.steps += 1
+    if depth > 48 || vm.steps > 20000 || std.perf.now_ns() >= vm.deadline { fail ScriptError {} }
+    if vm.thrown || vm.returning { return .Undefined }
+    let .Some(e) = code.get_view(id) else { fail ScriptError {} }
+    let d = depth + 1
+    if e.op == "block" {
+        for stmt in e.args {
+            let _v = js_eval(code, mut vm, mut doc, scope, stmt, d)?
+            if vm.returning || vm.thrown || vm.breaking || vm.continuing { break }
+        }
+        return .Undefined
+    }
+    if e.op == "name" { return js_read_name(vm, scope, e.text)? }
+    if e.op == "constructor" { return .Host { name: e.text.clone() } }
+    if e.op == "number" {
+        let n = std.num.parse_f64(e.text) ?? { fail ScriptError {} }
+        return .Number { value: n }
+    }
+    if e.op == "string" { return .Text { value: e.text.clone() } }
+    if e.op == "function" { return .Function { body: id, scope } }
+    if e.op == "object" {
+        let object = js_object(mut vm, 0)?
+        for field in e.args {
+            let v = js_eval(code, mut vm, mut doc, scope, code[field].args[0], d)?
+            js_put(mut vm, object, code[field].text, v)?
+        }
+        return .Object { id: object }
+    }
+    if e.op == "if" {
+        let condition = js_eval(code, mut vm, mut doc, scope, e.args[0], d)?
+        if vm.thrown || vm.returning || vm.breaking || vm.continuing { return .Undefined }
+        if js_truth(condition) { return js_eval(code, mut vm, mut doc, scope, e.args[1], d)? }
+        if e.args.len() == 3 { return js_eval(code, mut vm, mut doc, scope, e.args[2], d)? }
+        return .Undefined
+    }
+    if e.op == "while" {
+        loop {
+            let condition = js_eval(code, mut vm, mut doc, scope, e.args[0], d)?
+            if vm.thrown || vm.returning { break }
+            if vm.breaking { vm.breaking = false; break }
+            if !js_truth(condition) { break }
+            let _v = js_eval(code, mut vm, mut doc, scope, e.args[1], d)?
+            if vm.continuing { vm.continuing = false; continue }
+            if vm.breaking { vm.breaking = false; break }
+            if vm.returning || vm.thrown { break }
+        }
+        return .Undefined
+    }
+    if e.op == "for" {
+        let _init = js_eval(code, mut vm, mut doc, scope, e.args[0], d)?
+        loop {
+            let condition = js_eval(code, mut vm, mut doc, scope, e.args[1], d)?
+            if vm.thrown || vm.returning { break }
+            if vm.breaking { vm.breaking = false; break }
+            if !js_truth(condition) { break }
+            let _body = js_eval(code, mut vm, mut doc, scope, e.args[3], d)?
+            if vm.breaking { vm.breaking = false; break }
+            vm.continuing = false
+            if vm.thrown || vm.returning { break }
+            let _update = js_eval(code, mut vm, mut doc, scope, e.args[2], d)?
+            if vm.thrown || vm.returning || vm.breaking { break }
+        }
+        return .Undefined
+    }
+    if e.op == "break" {
+        vm.breaking = true
+        return .Undefined
+    }
+    if e.op == "continue" {
+        vm.continuing = true
+        return .Undefined
+    }
+    let first = e.args[0]
+    // try/catch: when the body throws, clear the throw flag, bind the thrown
+    // value to the catch name in a child scope, then run the handler.
+    if e.op == "try" {
+        let _v = js_eval(code, mut vm, mut doc, scope, first, d)?
+        if vm.thrown {
+            vm.thrown = false
+            let local = js_object(mut vm, scope)?
+            let exception = vm.result.clone()
+            js_define(mut vm, local, e.text, exception, false)?
+            return js_eval(code, mut vm, mut doc, local, e.args[1], d)?
+        }
+        return .Undefined
+    }
+    // Assignment: member and index targets write through js_set_member. A plain
+    // name must already exist in some environment. The assigned value is the
+    // result of the expression.
+    if e.op == "=" {
+        let key = code[first].text.clone()
+        let member = code[first].op == "member"
+        let object = if member { js_eval(code, mut vm, mut doc, scope, code[first].args[0], d)? } else { JsValue.Undefined }
+        let value = js_eval(code, mut vm, mut doc, scope, e.args[1], d)?
+        if vm.thrown { return .Undefined }
+        if member { js_set_member(mut vm, mut doc, object, key, value)? }
+        else if code[first].op == "name" {
+            let .Some(owner) = js_owner(vm, scope, key)? else { fail ScriptError {} }
+            js_put(mut vm, owner, key, value)?
+        } else { fail ScriptError {} }
+        return value
+    }
+    // Calls: a member call on the current event object can call
+    // stopPropagation or preventDefault. A member call on a plain object looks
+    // up its method and calls it. A free function value is called directly.
+    // Every other call goes to js_builtin with a method name (empty for free
+    // functions).
+    if e.op == "call" {
+        let member = code[first].op == "member"
+        let base = if member { code[first].args[0] } else { first }
+        let receiver = js_eval(code, mut vm, mut doc, scope, base, d)?
+        let args: Vec<JsValue> = []
+        for i in 1..e.args.len() {
+            args.push(js_eval(code, mut vm, mut doc, scope, e.args[i], d)?)
+        }
+        if vm.thrown { return .Undefined }
+        if member && (receiver is .Object { .. }) {
+            if receiver is .Object { id: object } {
+                if object == vm.event_object && object != 0 {
+                    if code[first].text == "stopPropagation" { vm.stopped = true }
+                    else if code[first].text == "preventDefault" { vm.prevented = true }
+                    else { fail ScriptError {} }
+                    return .Undefined
+                }
+            }
+            let method = js_member(vm, doc, receiver, code[first].text)?
+            return js_invoke(code, mut vm, mut doc, method, args, d)?
+        }
+        if !member && (receiver is .Function { .. }) {
+            return js_invoke(code, mut vm, mut doc, receiver, args, d)?
+        }
+        let method = if member { code[first].text.clone() } else { "" }
+        return js_builtin(mut vm, mut doc, receiver, method, args)?
+    }
+    let left = js_eval(code, mut vm, mut doc, scope, first, d)?
+    if vm.thrown { return .Undefined }
+    if e.op == "member" { return js_member(vm, doc, left, e.text)? }
+    if e.op == "index" {
+        let key = js_eval(code, mut vm, mut doc, scope, e.args[1], d)?
+        return js_member(vm, doc, left, js_text(key)?)?
+    }
+    if e.op == "declare" {
+        js_define(mut vm, scope, e.text, left, e.args[1] == 1)?
+        return .Undefined
+    }
+    if e.op == "return" || e.op == "throw" {
+        vm.result = move left
+        vm.returning = e.op == "return"
+        vm.thrown = e.op == "throw"
+        return .Undefined
+    }
+    if e.op == "unary" {
+        if e.text == "!" { return .Boolean { value: !js_truth(left) } }
+        let n = js_number(left)?
+        return .Number { value: if e.text == "-" { -n } else { n } }
+    }
+    // && and || evaluate the right side only when needed, and return one
+    // operand unchanged (not a boolean).
+    if (e.op == "&&" && !js_truth(left)) || (e.op == "||" && js_truth(left)) { return left }
+    let right = js_eval(code, mut vm, mut doc, scope, e.args[1], d)?
+    if vm.thrown { return .Undefined }
+    if e.op == "&&" || e.op == "||" { return right }
+    js_binary(e.op, left, right)?
+}

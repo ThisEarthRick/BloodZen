@@ -1,0 +1,39 @@
+namespace bloodzen
+
+// Read-only document diagnostics for the Ctrl+I information view. The report
+// is built from the tab's current document and session. It never fetches a
+// URL, changes state or exposes anything except counts and allowed URLs.
+
+// Build the report: title, URL, load metadata, node and drawing counts,
+// viewport, scroll, DPI, retained bytes, images, stylesheets, skipped assets
+// and script status. Output stops at MAX_PREVIEW bytes on a UTF-8 boundary.
+priv fn document_info(t: Tab) -> str {
+    let report = "Title: ${tab_title(t)}\nAddress: ${t.session.doc.url}\n${t.metadata}\n"
+    report.push("Nodes: ${t.session.doc.nodes.len()}    Drawing operations: ${t.session.frame.items.len()}\n")
+    report.push("Page: ${t.session.frame.width} x ${t.session.frame.height} CSS px    Scroll: ${t.session.scroll}    DPI: ${t.session.frame.dpi}\n")
+    report.push("Estimated retained bytes: ${retained(t.session)}\n\n")
+    report.push("Images: ${t.session.doc.images.len()}    Stylesheets: ${t.session.doc.sheets}    Skipped: ${t.session.doc.skipped}\n")
+    for node in t.session.doc.nodes {
+        if node.tag == "img" {
+            let src = attr(node.attrs, "src")
+            if node.image == 0 { report.push("Image skipped: $src\n") }
+            else {
+                let size = t.session.doc.images[node.image - 1].size
+                report.push("Image ${size.width} x ${size.height}: $src\n")
+            }
+        } else if node.tag == "link" && std.text.ascii_lower_str(attr(node.attrs, "rel")) == "stylesheet" {
+            let href = attr(node.attrs, "href")
+            let state = if node.text.is_empty() { "skipped" } else { "loaded" }
+            report.push("CSS $state: $href\n")
+        }
+        if report.len() > MAX_PREVIEW {
+            let end = report.floor_char_boundary(MAX_PREVIEW)
+            return "${report[0..end]}\n[Report truncated]"
+        }
+    }
+    report.push("\nOnly authorized local resources can load. ")
+    if t.session.scripts.failed { report.push("Script stopped after an unsupported operation, failure or limit.") }
+    else if t.session.scripts.code.is_empty() { report.push("No active scripts.") }
+    else { report.push("Trusted fixture script active. Jobs: ${t.session.scripts.state.jobs.len()}") }
+    report
+}

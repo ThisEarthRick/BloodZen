@@ -1,5 +1,73 @@
 # Windows verification
 
+## Tab folders
+
+Three further launches with an isolated profile verified dragging Projects above the expanded Research folder, collapsing Research and moving it to Study. After restart, Research remained collapsed with both members. Choosing **Delete folder** from its context menu kept About and Welcome open as regular tabs. A third launch confirmed their order and the existing selection in Study. All three launches exited with code 0.
+
+Two native launches with an isolated profile verified creating Work, dragging About into it, renaming it to Research and collapsing it. After restart, Research remained collapsed and About was still active. Expanding the folder and dragging About onto **Move out** restored it to the regular list. Both launches exited with code 0.
+
+## Pinned tabs
+
+The sidebar uses User32's CreatePopupMenu, AppendMenuW, TrackPopupMenuEx and DestroyMenu for the tab context menu. The list stores the pin flag in each row's item data for drawing. Signatures and flags were checked against WinUser.h in Windows SDK 10.0.26100.0.
+
+With a disposable profile, right-clicking About and pinning it moved it above Welcome while Welcome remained active. Dragging Welcome above the pin kept the groups in order. Restarting restored the crimson pin, order and selection. Unpinning About restored its page icon and saved two regular tabs. Both launches exited with code 0.
+
+## Sidebar tab dragging
+
+The native lists use User32 mouse capture during a drag. The shell converts the pointer position to each list's coordinates and uses its first visible row and item height to place the drop marker. The profile stores tab records in workspace order.
+
+Two Windows launches with a disposable profile verified moving Welcome below Blank, transferring About to Study and cancelling another reorder with Escape. After restart Personal contained Blank followed by Welcome, and Study contained Blank followed by About. Clicking About displayed its page. Both launches exited with code 0.
+
+## Sidebar persistence and motion
+
+The Windows 11 x64 shell uses the existing User32 dependency. A 15 ms timer advances a 180 ms slide from elapsed time. [Deferred window positioning](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-deferwindowpos) moves the controls together in client coordinates. The shell skips animation when [SystemParametersInfoW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow) reports disabled client-area animation or fails to read the setting.
+
+Four launches with a disposable profile verified a manual width of 340 logical pixels, pinned restoration, collapsed restoration, quitting during a temporary reveal and pinning again. All exited with code 0. Samples of the sidebar's right edge progressed from 340 to 0 and back. Windows animations were enabled on this machine. The system setting was left unchanged.
+
+## Integrated frame and tab controls
+
+BloodZen retains the Windows sizing and caption styles for native movement. [WM_NCCALCSIZE](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-nccalcsize) gives the shell the title area. When maximized, the callback adjusts only the first rectangle during the message to preserve the invisible sizing border. [WM_NCHITTEST](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-nchittest) distinguishes the drag strip, client controls and eight resize directions. The buttons are native child controls drawn by Blood. Windows still determines outer corner availability. GDI draws rounded rows and fields. The canvas window owns its rounded clipping region after [SetWindowRgn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn) succeeds.
+
+The tab list uses the first visible row and measured row height. A close requires a press and release over the same stable tab ID. A pointer release outside the X cancels it. Saved, History and Settings keep their separate actions.
+
+The native suite covers the integrated frame, edge coordinates and scrolled rows. In an isolated profile an automated pointer drag moved a 1000 × 650 window from (80, 60) to (120, 105). A corner drag enlarged it to 1055 × 710. Double-click messages toggled maximize and restore. Separate pointer clicks exercised maximize, restore, minimize and close. Closing Welcome from its hover X left About selected. The test windows exited with code 0. Mixed-DPI monitor transitions and the Windows snap layout flyout were not verified.
+
+## Historical native title bar regression
+
+The top-level STATIC control did not identify the caption buttons during pointer hit testing. The shell now sends WM_NCHITTEST to DefWindowProcW in the existing User32 library. Windows determines the button, caption and border locations.
+
+The former native caption test failed before the change and passed afterward. The integrated frame tests above replace it. For a separate launch check, target the window titled BloodZen (class Static), since the process can also have a console. Windows UI Automation verified maximize, restore, minimize, restore and close with an isolated profile. Both restores returned to 1000 × 650 and the process exited with code 0. This check exercises state changes without physical mouse clicks.
+
+The hit test alone missed a second failure. STATIC received WM_NCLBUTTONDOWN without starting a window command. The shell now delegates frame presses and double-clicks to DefWindowProcW as well. WM_EXITSIZEMOVE requests a final layout after the native drag loop, and the shell and controls repaint after resizing.
+
+Repeat the following mouse regression check on Welcome with an isolated profile. These steps passed with automated Windows pointer input on the rebuilt executable.
+
+1. Drag an empty part of the title bar. The window should move without changing size.
+2. Drag the left edge inward, then the upper-left corner down and right. Check that the toolbar fits and the welcome heading stays centered in the page without leftover text.
+3. Click Maximize and Restore. The visible frame went from 731 × 561 to 1920 × 1032 and back to the same position and size.
+4. Click Minimize and verify the window is minimized. Reactivate it and click Close. The test process exited with code 0.
+
+## UI review, sidebar stretching and brand
+
+On 2026-12-28, a review of the sidebar and tab panel found four presentation defects. Desktop captures from a temporary Python message driver with isolated profiles confirmed each fix:
+
+- Growing or shrinking the sidebar left pieces of the previous rounded address frame or cut off the new frame's right corners. Owner-drawn panels repainted only the invalidated strip. `layout` now invalidates the whole `SIDE_PANEL` after placing it. Simulated splitter drags changed the width from 240 to 440 and back to 204 logical pixels at 1000 × 650; window resizes to 720 × 520 and 1400 × 900, and the minimum 580 × 400, also kept the frame intact.
+- While the sidebar was shown as a hover overlay, the status line moved from its hidden position even though the page did not move. It now follows the page mode: beside the sidebar when pinned, otherwise starting after **LOCAL ONLY**.
+- Rows in the Saved, History and Settings panels had no hover highlight. List hover now uses the same row marker for every panel and suppresses the tab close glyph outside the Tabs panel.
+- Lists with overflow showed a light scrollbar on the dark sidebar. Both lists now call `SetWindowTheme(hwnd, "DarkMode_Explorer", NULL)`; the scrollbar, thumb and arrows use the dark theme.
+
+The brand mark from `assets/brand/bloodzen.svg` is now drawn with GDI+ vector paths for the Welcome and About masthead, the sidebar footer and the window icon. `assets/brand/bloodzen.ico` was generated from the dark artwork. Blood 0.0.23 rejects a `windows` package section and non-flag linker inputs in `ld_flags`, so it cannot embed an executable icon resource; the File Explorer icon remains the toolchain default.
+
+Checks on 2026-12-28: `blood check`, `blood lint` (0 findings), `blood test` and `blood test --engine native` passed with 113 tests in each runner, and `blood build -o bloodzen.exe` succeeded. The [brand test](../../src/ui/brand_tests.blood) starts GDI+, rasterizes the drop and ripples, checks transparent corners and opaque crimson pixels, draws the rounded icon tile and creates an HICON. The temporary desktop driver read nonzero small and big icons with `WM_GETICON`, checked the editor, library hover, scrolling, splitter and window stretching states, and confirmed the window exited with code 0. Physical splitter dragging, mixed-DPI icon sizes and the Explorer file icon were not checked.
+
+Dependencies added: Uxtheme.dll 10.0.26100.9949 for [SetWindowTheme](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-setwindowtheme) (Windows system component, Microsoft license terms) and the existing Gdiplus.dll 10.0.26100.10248 for vector paths and icon creation. No package was added.
+
+## Source layout, 2026-12-28
+
+The 69 files in `src/` were flat. They are now grouped into `app/`, `browser/`, `storage/`, `engine/` (`html/`, `dom/`, `css/`, `layout/`, `media/`, `script/`, `resource/`), `ui/` and `platform/` (`metrics.blood` plus `windows/`). `src/app/main.blood` remains the entry `bloodzen.main`. `platform_tests.blood` moved to `engine/engine_behavior_tests.blood`; other test files keep their names beside the related code. All files still use the `bloodzen` namespace. The full tree is in [SPECIFICATIONS section 8](../../SPECIFICATIONS.md#8-repository-organization).
+
+A temporary Blood package probe confirmed that Blood 0.0.23 discovers sources and `*_tests.blood` files in nested folders and builds an entry namespace from a subfolder. After the move, `blood check`, `blood lint` (0 findings), `blood test` and `blood test --engine native` passed with 113 tests in each runner, and `blood build -o bloodzen.exe` succeeded. The rebuilt executable opened with both window icons set and exited with code 0. No behavior code changed. Engine source files do not refer to browser, UI or storage types; tests and the platform adapters connect the layers.
+
 ## Phase 6 platform dependencies
 
 The resolver diagnostic uses Ws2_32.dll 10.0.26100.9949 on Windows 11 x64 under Microsoft Windows license terms. [GetAddrInfoW](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfow) resolves the literal localhost. The [ADDRINFOW layout](https://learn.microsoft.com/en-us/windows/win32/api/ws2def/ns-ws2def-addrinfow) and socket address are read only while the Windows allocation is live. No addresses from this diagnostic enter navigation.
@@ -8,10 +76,12 @@ The Windows 11 x64 prototypes use system libraries under the Microsoft Windows l
 
 ### Phase 6 results and review
 
-- On Windows build 26300.10251, Blood 0.0.23 passed check, lint with zero findings, 78 tests in each runner and a build of `bloodzen-network.exe`. The [network tests](../../src/network_tests.blood) include framing conflicts, every truncated prefix of a chunked body, 45 malformed URL/header/markup combinations, policy intersection, cookie grammar and cache isolation. This is a bounded regression corpus. Sustained fuzz testing is still needed.
+- On Windows build 26300.10251, Blood 0.0.23 passed check, lint with zero findings, 78 tests in each runner and a build of `bloodzen-network.exe`. The [network tests](../../src/engine/resource/network_tests.blood) include framing conflicts, every truncated prefix of a chunked body, 45 malformed URL/header/markup combinations, policy intersection, cookie grammar and cache isolation. This is a bounded regression corpus. Sustained fuzz testing is still needed.
 - A disposable server and a hidden native window with an isolated profile exercised a sibling redirect, a denied image and two references to the same sheet. With a strict document cookie the server observed two sheet requests carrying the cookie. The next load without a cookie sent one sheet request and applied it twice. Both runs showed two sheets and one skipped asset, saved the final URL only and exited 0. Repeated with chunked stylesheet responses.
 - [WinHTTP options](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags) were checked against the SDK. An untrusted disposable certificate for the correct loopback address failed before any HTTP request, with [WinHTTP secure failure 12175](https://learn.microsoft.com/en-us/windows/win32/winhttp/error-messages). No trust store was changed. No trusted local HTTPS endpoint was available. A separate loopback server sent gzip data. The marker matched (exit 0), excess decoded data failed (28), and a redirect failed without another request (26).
 - Five consecutive [AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation) diagnostics returned 0. A direct child invocation failed its own token check (41). The prototype uses a [temporary profile](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-createappcontainerprofile), [security capabilities](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute) and [job limits](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects). A derived SID without a profile and a minimal environment were insufficient on this host. The working check creates and removes a temporary profile and passes a fixed list of Windows directory variables.
+- On 2026-12-28, the isolation diagnostic was changed to read one length-prefixed HTML message (four-byte big-endian length, at most 4096 bytes) from an inherited pipe read end instead of receiving HTML on the command line. The child inherits only that handle through a handle-list process attribute. During development, `CreateProcessW` returned `ERROR_INVALID_PARAMETER` (87) until the handle-list and capability buffers were explicitly retained until the call returned, because Blood releases local values after their last use; both are now kept alive with `defer keep_capabilities(...)`. Five consecutive `--check-isolation` runs returned 0, and a direct launch without AppContainer still fails the child's own token check (41). The parser child still does not include the renderer, image decoders or script runtime; that integration remains open.
+- The deterministic malformed-input test now runs 240 seeded rounds (seed 20261228) over URL authorization, headers, chunk decoding, HTML parsing, style resolution and reflow, plus raw invalid UTF-8 and NUL input. It is a fixed regression corpus; sustained isolated fuzzing remains open.
 - During code review, redirect targets were routed through link resolution, both wire and decoded chunk sizes were bounded, cached bodies were charged per reference, cookie state was cleared before returning data to the UI, and process termination was followed by a bounded wait. The [independent review](../PHASE-6.md#independent-review-handoff) is outstanding.
 
 ### Dependency assessment
@@ -35,6 +105,12 @@ A temporary Blood driver started the native build with an isolated LOCALAPPDATA 
 A diagnostic build of a temporary source copy also exposed the display list after native painting. At 427 logical pixels wide it reported a successful paint, one data reply, “East footbridge open” and “Selected: 8 km / 120 minutes”. With scripts off, the same input changed the radio and checkbox, left the estimate at its HTML fallback and produced zero replies.
 
 The media fixture reported 20 image frames and zero skipped resources after resize and posted media keys. It closed with code 0. These hidden-window checks do not establish physical keyboard behavior, visual quality, playback smoothness or audible output. The audio sample contains silence.
+
+### Phase 5.4 results
+
+On 2026-12-28, Blood 0.0.23 on Windows x64 passed `blood check`, `blood lint` with zero findings, `blood test` (110 passed: 67 executed and 43 cached), `blood test --engine native` (110 executed and passed) and `blood build -o bloodzen.exe`. The new [text-field tests](../../src/engine/dom/text_input_tests.blood) and [JS tests](../../src/engine/script/js_tests.blood) cover parsing, layout, focus order, hit testing, reset, caret boundaries, byte limits, `input` and `change` events, `.value`, failed-handler rollback, the [notebook fixture](../../tests/fixtures/notebook.html), `for` loops, `break`, `continue`, `%`, string escapes and attribute methods. The [isolation check](../../src/platform/windows/windows_isolation.blood) built from the same source passed five consecutive runs with the pipe message and handle list.
+
+The text-field window was not exercised with a native input driver. Physical typing, IME behavior, caret appearance and visual layout of text fields remain manual checks.
 
 ## Phase 4 platform dependencies
 
@@ -127,7 +203,7 @@ Tested on Windows 11 x64 build 26300. The [release instructions](https://github.
 | MSVC tools 14.51.36231 and Windows SDK 10.0.26100.0 | Windows build tools and import libraries, Microsoft license terms. |
 | User32.dll 10.0.26100.9949 | System window, label, timer and event handling, supplied under the Windows license. |
 
-The build shell could not resolve github.com, so the demo uses the Windows API directly. Blood's foreign function interface lets `src/windows.blood` call the specific User32 functions listed in the manifest. The message layout and handles assume x64. The narrow string calls use fixed ASCII labels only. Use Unicode APIs for future user text.
+The build shell could not resolve github.com, so the demo uses the Windows API directly. Blood's foreign function interface lets `src/platform/windows/windows.blood` call the specific User32 functions listed in the manifest. The message layout and handles assume x64. The narrow string calls use fixed ASCII labels only. Use Unicode APIs for future user text.
 
 ## Reproduction
 

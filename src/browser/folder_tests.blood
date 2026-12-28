@@ -1,0 +1,152 @@
+namespace bloodzen
+
+// Tests for single-level tab folders: ordering, membership, limits, visible
+// rows, moves between workspaces and profile validation.
+
+// Folder drop gaps skip pinned tabs and expanded folder children. Reordering
+// folders keeps member tabs attached, and the same folder order survives a
+// profile round trip.
+test "folder gaps skip pinned tabs and expanded children, and restore order" {
+    let b = start()
+    assert new_tab(mut b) == ""
+    assert toggle_tab_pin(mut b.spaces[0], 2)
+    assert name_folder(mut b, 0, "A") == ""
+    assert name_folder(mut b, 0, "B") == ""
+    assert drop_tab(mut b.spaces[0], 3, 1, false)
+    let before = folder_gap(b.spaces[0], 0, false)
+    let after = folder_gap(b.spaces[0], 1, true)
+    assert before.index == 0 && before.line == 1
+    assert after.index == 1 && after.line == 3
+    assert !reorder_folder(mut b.spaces[0], 4, after.index)
+    assert !reorder_folder(mut b.spaces[0], 99, 0)
+    assert !reorder_folder(mut b.spaces[0], 4, 3)
+    assert reorder_folder(mut b.spaces[0], 4, 2)
+    let restored = decode_profile(encode_profile(b), Policy {})?
+    let rows = sidebar_rows(restored.spaces[0])
+    assert rows[0].tab == 2 && rows[1].folder == 5 && rows[2].folder == 4
+    assert rows[3].tab == 3 && rows[3].selected
+    assert reorder_folder(mut restored.spaces[0], 4, 0)
+    assert restored.spaces[0].folders[0].id == 4
+}
+
+// Moving a collapsed folder keeps all its member tabs, their pending loads
+// and the destination selection. Deleting a folder ungroups its tabs without
+// closing them or changing the selected page.
+test "collapsed folder transfer and deletion preserve live members and selections" {
+    let b = start()
+    b.policy = local_policy()
+    assert new_tab(mut b) == ""
+    assert name_folder(mut b, 0, "Work") == ""
+    assert drop_tab(mut b.spaces[0], 2, 0, false)
+    assert drop_tab(mut b.spaces[0], 3, 0, false)
+    b.spaces[0].folders[0].collapsed = true
+    begin(mut b.spaces[0].tabs[0], b.policy, 7, "bloodzen://fixture/a.html", .None)
+    assert new_space(mut b, "Study") == ""
+    select_space(mut b, 1)
+    assert transfer_folder(mut b, 4, 1) == ""
+    assert transfer_folder(mut b, 4, 99) == ""
+    assert transfer_folder(mut b, 4, 5) != ""
+    assert b.active == 1 && b.spaces[0].empty_view && b.spaces[0].folders.is_empty()
+    assert b.spaces[1].selected == 6 && b.spaces[1].folders[0].collapsed
+    assert b.spaces[1].tabs[1].id == 2 && b.spaces[1].tabs[2].id == 3
+    select_tab(mut b.spaces[1], 3)
+    assert delete_folder(mut b.spaces[1], 4)
+    assert !delete_folder(mut b.spaces[1], 4)
+    assert b.spaces[1].tabs[1].pending.id == 7 && b.spaces[1].tabs[1].folder == 0
+    assert b.spaces[1].selected == 3 && b.spaces[1].tabs[2].folder == 0
+    let restored = decode_profile(encode_profile(b), b.policy)?
+    assert restored.spaces[1].folders.is_empty() && restored.spaces[1].tabs.len() == 3
+}
+
+// A folder transfer checks the destination's 16-folder limit and the global
+// 64-tab limit before moving anything. A refused move leaves the whole
+// profile text unchanged.
+test "folder moves reject capacity failures before moving any member" {
+    let b = start()
+    assert name_folder(mut b, 0, "Work") == ""
+    assert drop_tab(mut b.spaces[0], 2, 0, false)
+    assert new_space(mut b, "Study") == ""
+    for i in 0..16 { assert name_folder(mut b, 0, "F$i") == "" }
+    select_space(mut b, 1)
+    let full = encode_profile(b)
+    assert transfer_folder(mut b, 3, 4).contains("16")
+    assert encode_profile(b) == full
+    assert delete_folder(mut b.spaces[1], 6)
+    select_space(mut b, 4)
+    for i in 0..62 { assert new_tab(mut b) == "" }
+    select_space(mut b, 1)
+    let limit = encode_profile(b)
+    assert transfer_folder(mut b, 3, 4).contains("limit")
+    assert encode_profile(b) == limit
+}
+
+// The sidebar row list contains headers, member counts and expanded tabs.
+// Collapsing hides rows but marks the header selected when the selected tab is
+// inside. Moving a tab back out restores it as an ungrouped live tab.
+test "folders project visible rows without losing the selected page" {
+    let b = start()
+    assert new_tab(mut b) == ""
+    assert name_folder(mut b, 0, "Work") == ""
+    assert name_folder(mut b, 4, " Study ") == ""
+    assert name_folder(mut b, 0, "Empty") == ""
+    assert drop_tab(mut b.spaces[0], 3, 0, false)
+    assert drop_tab(mut b.spaces[0], 2, 1, false)
+    let rows = sidebar_rows(b.spaces[0])
+    assert rows.len() == 4 && rows[0].count == 2 && rows[3].count == 0
+    assert rows[1].tab == 2 && rows[2].tab == 3 && rows[2].selected
+    b.spaces[0].folders[0].collapsed = true
+    let restored = decode_profile(encode_profile(b), Policy {})?
+    let folded = sidebar_rows(restored.spaces[0])
+    assert folded.len() == 2 && folded[0].selected && folded[0].count == 2
+    assert restored.spaces[0].folders[0].name == "Study" && restored.spaces[0].selected == 3
+    assert restored.next_id == 6 && restored.spaces[0].folders[1].name == "Empty"
+    restored.spaces[0].folders[0].collapsed = false
+    assert drop_tab(mut restored.spaces[0], 2, 4, false)
+    let open = sidebar_rows(restored.spaces[0])
+    assert open[0].count == 1 && open[3].tab == 2 && open[3].folder == 0
+    assert current(restored.spaces[0].tabs[open[3].index]) == .Welcome
+}
+
+// Pinning clears folder membership, dropping a pinned tab into a folder
+// unpins it, and moving a tab to another workspace clears its folder ID.
+test "moving tabs between folders, pins and workspaces keeps membership local" {
+    let b = start()
+    assert name_folder(mut b, 0, "A") == ""
+    assert name_folder(mut b, 0, "B") == ""
+    assert toggle_tab_pin(mut b.spaces[0], 2)
+    assert drop_tab(mut b.spaces[0], 2, 1, false)
+    assert !b.spaces[0].tabs[0].pinned && b.spaces[0].tabs[0].folder == 3
+    assert drop_tab(mut b.spaces[0], 2, 2, false)
+    assert b.spaces[0].tabs[0].folder == 4
+    assert toggle_tab_pin(mut b.spaces[0], 2)
+    assert b.spaces[0].tabs[0].folder == 0
+    assert drop_tab(mut b.spaces[0], 2, 1, false)
+    assert new_space(mut b, "Elsewhere") == ""
+    select_space(mut b, 1)
+    assert transfer_tab(mut b, 2, 5) != ""
+    assert b.spaces[1].tabs[1].folder == 0 && sidebar_rows(b.spaces[0]).len() == 2
+}
+
+// Invalid folder names, unknown IDs, full folders, bad profile references and
+// old BloodZen3 data are handled safely. Without session restore, folders are
+// not restored.
+test "folder limits, legacy sessions and invalid references" {
+    let b = start()
+    let old = decode_profile(encode_profile(b).replace("BloodZen4", "BloodZen3"), Policy {})?
+    assert old.spaces[0].folders.is_empty()
+    for bad in ["  ", "bad\tname", "bad\nname"] { assert name_folder(mut b, 0, bad) != "" }
+    assert name_folder(mut b, 99, "Missing") != ""
+    assert !drop_tab(mut b.spaces[0], 2, 2, false)
+    assert !drop_tab(mut b.spaces[0], 9, 0, false)
+    for i in 0..16 { assert name_folder(mut b, 0, "Folder $i") == "" }
+    assert name_folder(mut b, 0, "Overflow") != ""
+    assert drop_tab(mut b.spaces[0], 2, 0, false)
+    let data = encode_profile(b)
+    for invalid in [data.replace("M\t3", "M\t99"), data.replace("F\t3\t0", "F\t3\t2"),
+        data.replace("F\t3", "F\t1"), data.replace("BloodZen4", "BloodZen3")] {
+        assert (try decode_profile(invalid, Policy {})).is_err()
+    }
+    b.library.restore = false
+    let fresh = decode_profile(encode_profile(b), Policy {})?
+    assert fresh.spaces[0].folders.is_empty()
+}

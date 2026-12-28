@@ -1,0 +1,133 @@
+namespace bloodzen
+
+// Tests for pinned tabs, row ordering and moving tabs between workspaces.
+
+// Pinning a background tab keeps the current page selected and places the tab
+// in the pinned group. Regular tabs cannot be reordered above pinned tabs, and
+// unpinning moves a tab to the start of the regular group.
+test "pinning background tabs preserves selection and constrains reordering" {
+    let b = start()
+    assert new_tab(mut b) == ""
+    assert new_tab(mut b) == ""
+    assert toggle_tab_pin(mut b.spaces[0], 3)
+    assert toggle_tab_pin(mut b.spaces[0], 2)
+    assert b.spaces[0].selected == 4 && pinned_count(b.spaces[0]) == 2
+    assert b.spaces[0].tabs[0].id == 3
+    assert !reorder_tab(mut b.spaces[0], 4, 0)
+    assert reorder_tab(mut b.spaces[0], 3, 3)
+    assert b.spaces[0].tabs[1].id == 3
+    assert toggle_tab_pin(mut b.spaces[0], 2)
+    assert b.spaces[0].tabs[0].id == 3 && b.spaces[0].tabs[1].id == 2
+    assert !b.spaces[0].tabs[1].pinned && !toggle_tab_pin(mut b.spaces[0], 99)
+    assert toggle_tab_pin(mut b.spaces[0], 3)
+    assert pinned_count(b.spaces[0]) == 0
+}
+
+// Moving a pinned tab to another workspace appends it to that workspace's pin
+// group. Both workspaces keep their pin order and selection after a profile
+// round trip.
+test "workspace transfer appends to destination pins and restores both groups" {
+    let b = start()
+    assert toggle_tab_pin(mut b.spaces[0], 2)
+    assert new_space(mut b, "Study") == ""
+    assert toggle_tab_pin(mut b.spaces[1], 4)
+    assert new_tab(mut b) == ""
+    select_space(mut b, 1)
+    assert transfer_tab(mut b, 2, 3) != ""
+    let restored = decode_profile(encode_profile(b), Policy {})?
+    assert pinned_count(restored.spaces[0]) == 0 && pinned_count(restored.spaces[1]) == 2
+    assert restored.spaces[1].tabs[0].id == 4 && restored.spaces[1].tabs[1].id == 2
+    assert restored.spaces[1].tabs[2].id == 5 && restored.spaces[1].selected == 5
+    b.library.restore = false
+    let fresh = decode_profile(encode_profile(b), Policy {})?
+    assert fresh.spaces.len() == 1 && pinned_count(fresh.spaces[0]) == 0
+}
+
+// Older profiles without pin markers restore every tab as regular. A profile
+// with a pinned row after a regular row is rejected.
+test "old tabs default to regular and out of order pins are rejected" {
+    let b = start()
+    assert new_tab(mut b) == ""
+    let data = encode_profile(b)
+    let old = decode_profile(data.replace("BloodZen4", "BloodZen2"), Policy {})?
+    assert pinned_count(old.spaces[0]) == 0 && old.spaces[0].selected == 3
+    assert (try decode_profile(data.replace("T\t3", "P\t3"), Policy {})).is_err()
+}
+
+// Reordering swaps rows only: tab IDs, live history, scroll/selection and
+// restored order stay correct. Invalid moves and transfers change nothing.
+test "reordering keeps live tabs, selection and exact order after profile restore" {
+    let b = start()
+    assert new_tab(mut b) == ""
+    assert new_tab(mut b) == ""
+    begin(mut b.spaces[0].tabs[1], b.policy, 1, "bloodzen://about", .None)
+    assert reorder_tab(mut b.spaces[0], 2, 3)
+    assert b.spaces[0].tabs[2].id == 2 && b.spaces[0].selected == 4
+    assert reorder_tab(mut b.spaces[0], 4, 0)
+    assert b.spaces[0].tabs[1].history.len() == 2
+    let restored = decode_profile(encode_profile(b), Policy {})?
+    assert restored.spaces[0].tabs[0].id == 4 && restored.spaces[0].selected == 4
+    assert current(restored.spaces[0].tabs[1]) == .About
+    assert current(restored.spaces[0].tabs[2]) == .Welcome
+    let saved = encode_profile(b)
+    assert !reorder_tab(mut b.spaces[0], 3, 1)
+    assert !reorder_tab(mut b.spaces[0], 3, 2)
+    assert !reorder_tab(mut b.spaces[0], 3, 4)
+    assert !reorder_tab(mut b.spaces[0], 90, 0)
+    assert transfer_tab(mut b, 2, 1) == ""
+    assert transfer_tab(mut b, 3, 99) == ""
+    assert transfer_tab(mut b, 99, 1) == ""
+    assert saved == encode_profile(b)
+}
+
+// Transferring a tab keeps both workspaces' selections and the tab's pending
+// load. A reply for the tab in the inactive workspace is applied without
+// repainting the active workspace; the destination selection stays unchanged.
+test "transfer preserves both selections and pending navigation follows a moved tab" {
+    let b = start()
+    b.policy = local_policy()
+    assert new_tab(mut b) == ""
+    assert new_space(mut b, "Study") == ""
+    select_space(mut b, 1)
+    begin(mut b.spaces[0].tabs[0], b.policy, 7, "bloodzen://fixture/a.html", .None)
+    assert transfer_tab(mut b, 2, 4) != ""
+    assert b.active == 1 && b.spaces[0].selected == 3 && b.spaces[1].selected == 5
+    assert b.spaces[1].tabs[1].pending.id == 7
+    assert !accept_reply(mut b, sample(2, 7, "bloodzen://fixture/a.html"))
+    assert b.spaces[1].tabs[1].pending.id == 0
+    let restored = decode_profile(encode_profile(b), b.policy)?
+    assert restored.spaces[1].tabs[0].id == 5 && restored.spaces[1].tabs[1].id == 2
+    assert restored.spaces[1].tabs[1].resume && restored.spaces[1].selected == 5
+    assert restored.spaces[0].selected == 3
+}
+
+// Moving the selected tab selects a neighbor in the source workspace. Moving
+// into an empty destination replaces its hidden Blank placeholder, and moving
+// a workspace's final tab leaves a hidden Blank tab behind.
+test "moving selected and final tabs chooses a neighbor and replaces empty targets" {
+    let b = start()
+    assert new_tab(mut b) == ""
+    assert new_space(mut b, "Study") == ""
+    b.spaces[1].empty_view = true
+    select_space(mut b, 1)
+    assert transfer_tab(mut b, 3, 4) != ""
+    assert b.spaces[0].selected == 2 && !b.spaces[1].empty_view
+    assert b.spaces[1].tabs.len() == 1 && b.spaces[1].selected == 3
+    assert transfer_tab(mut b, 2, 4) != ""
+    assert b.spaces[0].empty_view && current(b.spaces[0].tabs[0]) == .Blank
+    assert b.spaces[1].tabs.len() == 2 && b.spaces[1].tabs[1].id == 2
+    let restored = decode_profile(encode_profile(b), Policy {})?
+    assert restored.spaces[1].tabs[1].id == 2
+}
+
+// Moving the last tab out of a workspace at the 64-tab limit is refused
+// because the source would need a new blank tab. Neither workspace changes.
+test "moving the last tab at capacity cannot lose the tab" {
+    let b = start()
+    assert new_space(mut b, "Full") == ""
+    for i in 0..62 { assert new_tab(mut b) == "" }
+    select_space(mut b, 1)
+    let before = encode_profile(b)
+    assert transfer_tab(mut b, 2, 3).contains("limit")
+    assert tab_count(b) == 64 && encode_profile(b) == before
+}

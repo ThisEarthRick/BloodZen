@@ -1,0 +1,214 @@
+namespace bloodzen
+
+// HTML tokenizer. It scans a UTF-8 HTML string into a small token stream:
+// start and end tags with attributes, text with character references decoded,
+// comments, doctypes and end of file. It does not build a tree. Every scan is
+// bounded (EngineLimit) so malformed or huge input cannot use unlimited time
+// or memory.
+
+// Marker error: input exceeded a parser limit.
+@derive(Copy)
+priv struct EngineLimit {}
+
+// One name/value pair on a start tag. Names are lowercase ASCII.
+priv struct Attribute { name: str, value: str }
+
+// Token categories produced by the scanner.
+@derive(Copy, Eq)
+priv enum Kind { Start, End, Text, Comment, Doctype, Eof }
+
+// One lexical item. Start tags carry attributes and may be self-closing;
+// end tags, text, comments and doctypes carry only their kind (and text).
+priv struct Token {
+    self_closing: bool = false
+    kind: Kind
+    data: str = ""
+    attrs: Vec<Attribute> = []
+}
+
+// HTML whitespace: space, tab, line feed, form feed or carriage return.
+priv fn html_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+// Hex digit value 0-15, or 16 when the byte is not a hex digit.
+priv fn digit(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { return b.to_u32() - 48 }
+    if b >= 65 && b <= 70 { return b.to_u32() - 55 }
+    if b >= 97 && b <= 102 { return b.to_u32() - 87 }
+    16
+}
+
+// Decode the body of a character reference (the text between & and ;).
+// Supports amp, lt, gt, quot, apos, nbsp, and decimal or hex numeric values.
+// Unknown names return an empty string; invalid numeric values become U+FFFD.
+priv fn reference(key: str) -> str {
+    if key == "amp" { return "&" }
+    if key == "lt" { return "<" }
+    if key == "gt" { return ">" }
+    if key == "quot" { return "\"" }
+    if key == "apos" { return "'" }
+    if key == "nbsp" { return " " }
+    if !key.starts_with("#") { return "" }
+    let hex = key.starts_with("#x") || key.starts_with("#X")
+    let base: u32 = if hex { 16 } else { 10 }
+    let first: u64 = if hex { 2 } else { 1 }
+    if key.len() == first { return "" }
+    let n: u32 = 0
+    for i in first..key.len() {
+        let d = digit(key.byte(i))
+        if d >= base { return "" }
+        if n <= 1114111 { n = n * base + d }
+    }
+    if n == 0 || n > 1114111 || (n >= 55296 && n <= 57343) { return "�" }
+    std.text.from_scalar(n)
+}
+
+// Replace character references inside text. The scan extends at most 16
+// characters after & and requires a closing semicolon. Unknown or malformed
+// references stay as literal text.
+priv fn decode_refs(s: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    let out = ""
+    while i < s.len() {
+        if s.byte(i) == 38 {
+            let j = i + 1
+            while j < s.len() && j - i <= 16 && (std.text.is_ascii_alnum(s.byte(j)) || s.byte(j) == 35) { j += 1 }
+            if j < s.len() && s.byte(j) == 59 {
+                let decoded = reference(s[i + 1..j])
+                if !decoded.is_empty() {
+                    out.push(s[start..i])
+                    out.push(decoded)
+                    start = j + 1
+                    i = j
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[start..])
+    out
+}
+
+// True when an attribute name exists. Boolean attributes are true even with
+// an empty value.
+priv fn has_attr(attrs: Vec<Attribute>, key: str) -> bool {
+    for pair in attrs {
+        if pair.name == key { return true }
+    }
+    false
+}
+
+// First value for an attribute name, or an empty string when absent. The
+// first duplicate wins.
+priv fn attr(attrs: Vec<Attribute>, key: str) -> str {
+    for pair in attrs {
+        if pair.name == key { return pair.value.clone() }
+    }
+    ""
+}
+
+// Advance `pos` past HTML whitespace.
+priv fn skip_spaces(s: str, mut pos: u64) {
+    while pos < s.len() && html_space(s.byte(pos)) { pos += 1 }
+}
+
+// Read a start or end tag after `<` or `</`. Tag names are lowercased and
+// limited to 128 bytes. A tag has at most 64 attributes; a name is at most
+// 128 bytes and a value at most 8,192 bytes. Quoted and simple unquoted values
+// are supported, and references in values are decoded. End tags carry no
+// attributes.
+priv fn read_tag(s: str, mut pos: u64, closing: bool) -> Token fails { EngineLimit } {
+    let first = pos
+    while pos < s.len() && !html_space(s.byte(pos)) && s.byte(pos) != 47 && s.byte(pos) != 62 { pos += 1 }
+    if pos - first > 128 { fail EngineLimit {} }
+    let tag = std.text.ascii_lower_str(s[first..pos].clone())
+    let attrs: Vec<Attribute> = []
+    let self_closing = false
+    while pos < s.len() {
+        skip_spaces(s, mut pos)
+        if pos == s.len() { break }
+        let byte = s.byte(pos)
+        if byte == 62 {
+            pos += 1
+            break
+        }
+        if byte == 47 || byte == 61 {
+            if byte == 47 && pos + 1 < s.len() && s.byte(pos + 1) == 62 { self_closing = true }
+            pos += 1
+            continue
+        }
+        let start = pos
+        while pos < s.len() && !html_space(s.byte(pos)) && s.byte(pos) != 61 && s.byte(pos) != 62 && s.byte(pos) != 47 { pos += 1 }
+        if pos - start > 128 || attrs.len() >= 64 { fail EngineLimit {} }
+        let name = std.text.ascii_lower_str(s[start..pos].clone())
+        skip_spaces(s, mut pos)
+        // Optional =value. Quotes are optional; unquoted values end at space or `>`.
+        let value = ""
+        if pos < s.len() && s.byte(pos) == 61 {
+            pos += 1
+            skip_spaces(s, mut pos)
+            if pos < s.len() {
+                let q = s.byte(pos)
+                let quoted = q == 34 || q == 39
+                if quoted { pos += 1 }
+                let from = pos
+                while pos < s.len() {
+                    let c = s.byte(pos)
+                    if (quoted && c == q) || (!quoted && (html_space(c) || c == 62)) { break }
+                    pos += 1
+                }
+                if pos - from > 8192 { fail EngineLimit {} }
+                value = decode_refs(s[from..pos])
+                if quoted && pos < s.len() { pos += 1 }
+            }
+        }
+        attrs.push(Attribute { name: move name, value: move value })
+    }
+    Token { kind: if closing { Kind.End } else { Kind.Start }, data: move tag, attrs: move attrs, self_closing }
+}
+
+// Return the next token starting at `pos`. Inside a raw-text element (`raw`
+// holds its tag name), only a matching end tag with a delimiter exits text
+// mode. In raw text only a matching end tag with a delimiter exits the state.
+priv fn next_html(s: str, mut pos: u64, raw: str) -> Token fails { EngineLimit } {
+    if pos >= s.len() { return Token { kind: .Eof } }
+    let first = pos
+    if !raw.is_empty() {
+        // Find the matching closing tag, for example </script>. Text before it
+        // becomes one token; title and textarea decode character references.
+        while pos < s.len() {
+            let end = pos + raw.len() + 2
+            if end < s.len() && s.byte(pos) == 60 && s.byte(pos + 1) == 47 &&
+                (html_space(s.byte(end)) || s.byte(end) == 62 || s.byte(end) == 47) &&
+                std.text.ascii_lower_str(s[pos + 2..end].clone()) == raw { break }
+            pos += 1
+        }
+        if pos > first {
+            let text = if raw == "title" || raw == "textarea" { decode_refs(s[first..pos]) } else { s[first..pos].clone() }
+            return Token { kind: .Text, data: move text }
+        }
+    }
+    if s.byte(pos) == 60 && pos + 1 < s.len() {
+        let b = s.byte(pos + 1)
+        // Comments end at "-->"; doctypes and processing instructions end at ">".
+        if b == 33 || b == 63 {
+            let comment = s[pos..].starts_with("<!--")
+            let marker = if comment { "-->" } else { ">" }
+            let end = s.find_from(marker, pos + 2) ?? s.len()
+            pos = std.num.min(s.len(), end + marker.len())
+            return Token { kind: if comment { Kind.Comment } else { Kind.Doctype } }
+        }
+        let closing = b == 47
+        let name = if closing { pos + 2 } else { pos + 1 }
+        if name < s.len() && std.text.is_ascii_alpha(s.byte(name)) {
+            pos = name
+            return read_tag(s, mut pos, closing)?
+        }
+    }
+    // Anything else is text up to the next `<`, with references decoded.
+    pos += 1
+    while pos < s.len() && s.byte(pos) != 60 { pos += 1 }
+    Token { kind: .Text, data: decode_refs(s[first..pos]) }
+}

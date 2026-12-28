@@ -1,0 +1,281 @@
+namespace bloodzen
+
+// Loopback HTTP/1.1 client for the local development server. It sends one GET
+// request, reads the reply with limits, parses strict headers, supports
+// chunked bodies and same-origin redirects, and returns a Resource. There is
+// no TLS, proxy, compression, keep-alive or HTTP/2. Headers are limited to
+// 16 KiB, bodies to 1 MiB and redirects to three hops.
+
+// Parsed response headers: content policy from CSP, session cookie, stateful
+// flag, cache lifetime, chunked flag, status, media type, redirect location,
+// body size and whether Vary, Age or Pragma appeared.
+priv struct Headers {
+    policy: ContentPolicy = ContentPolicy {}
+    cookie: str = ""
+    stateful: bool = false
+    max_age: u64 = 0
+    chunked: bool = false
+    status: u16 = 0
+    media: str = ""
+    location: str = ""
+    size: u64 = 0
+}
+
+// Parse a response header block for a page request.
+priv fn parse_headers(raw: str) -> Result<Headers, LoadError> {
+    parse_for(raw, .Page)
+}
+
+// Parse a response header block for one purpose. Limit size (16 KiB) and line
+// count (2-128) and allow printable ASCII only. Require `HTTP/1.1` with status
+// 200 or a redirect (301, 302, 303, 307, 308). Header names are letters, digits
+// or `-`; values must be non-empty. Require exactly one of Content-Length or
+// `Transfer-Encoding: chunked`. Accept one Content-Type (optional
+// `charset=utf-8`; images must have no charset) matching the purpose. Collect
+// CSP rules, one valid Set-Cookie, one Cache-Control max-age, note Vary, Age or
+// Pragma, allow one Location on redirects, and reject Content-Encoding,
+// Content-Disposition, Upgrade and Trailer. A 200 needs a media type and a
+// length; a redirect needs a Location. Cache lifetime becomes 0 for Vary,
+// stateful or non-200 replies.
+priv fn parse_for(raw: str, purpose: Purpose) -> Result<Headers, LoadError> {
+    if raw.len() + 4 > MAX_HEADER { return .Err(.Headers) }
+    let lines = raw.split("\r\n")
+    if lines.len() < 2 || lines.len() > 128 { return .Err(.Headers) }
+    let h = Headers {}
+    let length_seen = false
+    let cache_seen = false
+    let vary = false
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        for c in line.chars() {
+            if c < 32 || c > 126 { return .Err(.Headers) }
+        }
+        if i == 0 {
+            if !line.starts_with("HTTP/1.1 ") || line.len() < 13 || line.byte(12) != 32 { return .Err(.Framing) }
+            let status = std.num.parse_u64(line[9..12]) ?? 0
+            if status != 200 && status != 301 && status != 302 && status != 303 && status != 307 && status != 308 { return .Err(.Status) }
+            h.status = status.to_u16()
+        } else {
+            let colon = line.find(":") ?? 0
+            if colon == 0 { return .Err(.Headers) }
+            for k in 0..colon {
+                if !std.text.is_ascii_alnum(line.byte(k)) && line.byte(k) != 45 { return .Err(.Headers) }
+            }
+            let key = std.text.ascii_lower_str(line[0..colon].clone())
+            let value = line[colon + 1..].clone().trim()
+            if value.is_empty() { return .Err(.Headers) }
+            if key == "content-length" {
+                if length_seen || h.chunked { return .Err(.Framing) }
+                length_seen = true
+                for c in value.chars() {
+                    if c < 48 || c > 57 { return .Err(.Framing) }
+                }
+                h.size = std.num.parse_u64(value) ?? std.u64.MAX
+                if h.size > MAX_BODY { return .Err(.TooLarge) }
+            } else if key == "transfer-encoding" {
+                if length_seen || h.chunked || std.text.ascii_lower_str(value) != "chunked" { return .Err(.Framing) }
+                h.chunked = true
+            } else if key == "content-type" {
+                if !h.media.is_empty() { return .Err(.Media) }
+                let lower = std.text.ascii_lower_str(value)
+                let parts = lower.split(";")
+                if parts.len() > 2 || (parts.len() == 2 && parts[1].trim() != "charset=utf-8") { return .Err(.Media) }
+                h.media = parts[0].trim()
+                if h.status == 200 && (!media_allowed(purpose, h.media) || (purpose == .Image && parts.len() != 1)) { return .Err(.Media) }
+                if h.status != 200 && !media_allowed(.Page, h.media) && !media_allowed(purpose, h.media) { return .Err(.Media) }
+            } else if key == "content-security-policy" {
+                for policy in value.split(",") { restrict_content(mut h.policy, policy) }
+            } else if key == "set-cookie" {
+                h.cookie = if h.stateful { "" } else { session_cookie(value) }
+                h.stateful = true
+            } else if key == "cache-control" {
+                h.max_age = if cache_seen { 0 } else { cache_lifetime(value) }
+                cache_seen = true
+            } else if key == "vary" || key == "age" || key == "pragma" {
+                vary = true
+            } else if key == "location" {
+                if !h.location.is_empty() { return .Err(.Redirect) }
+                h.location = move value
+            } else if key == "content-encoding" || key == "content-disposition" || key == "upgrade" || key == "trailer" {
+                return .Err(.Framing)
+            }
+        }
+    }
+    if !length_seen && !h.chunked { return .Err(.Framing) }
+    if h.status == 200 && h.media.is_empty() { return .Err(.Media) }
+    if h.status != 200 && h.location.is_empty() { return .Err(.Redirect) }
+    if vary || h.stateful || h.status != 200 { h.max_age = 0 }
+    .Ok(move h)
+}
+
+// Resolve a redirect `location` against the last URL in `seen`. Require a
+// non-empty list of fewer than 4 seen URLs, a resolvable link under the same
+// policy, no URL seen before and an HTTP destination.
+priv fn redirect(p: Policy, location: str, seen: Vec<str>) -> Result<str, LoadError> {
+    if seen.is_empty() || seen.len() >= 4 { return .Err(.Redirect) }
+    let .Some(url) = resolve_link(p, seen[seen.len() - 1], location) else { return .Err(.Redirect) }
+    if seen.contains(url) { return .Err(.Redirect) }
+    if authorize(p, url) is .Ok(.Http { .. }) { return .Ok(move url) }
+    .Err(.Redirect)
+}
+
+// A parsed HTTP response: headers and body bytes.
+priv struct Response {
+    head: Headers
+    body: Vec<u8>
+}
+
+// No trailers or extensions. Limit both wire framing and decoded output.
+// Decode strict chunked transfer encoding: each chunk is a hex size (at most 8
+// digits) and CRLF, then exactly that many bytes and CRLF. A zero-size chunk
+// must end the whole input. Allow at most 1024 data chunks and stop with
+// TooLarge when decoded bytes would pass `limit`.
+priv fn decode_chunks(wire: [u8], limit: u64) -> Result<Vec<u8>, LoadError> {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    for _chunk in 0..1025 {
+        let start = pos
+        let size: u64 = 0
+        while pos < wire.len() && wire[pos] != 13 {
+            let n = digit(wire[pos])
+            if pos - start >= 8 || n >= 16 { return .Err(.Framing) }
+            size = size * 16 + n.to_u64()
+            pos += 1
+        }
+        if pos == start || pos + 2 > wire.len() || wire[pos+1] != 10 { return .Err(.Framing) }
+        pos += 2
+        if size > limit - out.len() { return .Err(.TooLarge) }
+        let end = pos + size
+        if end + 2 > wire.len() || wire[end] != 13 || wire[end+1] != 10 { return .Err(.Framing) }
+        if size == 0 {
+            if end + 2 != wire.len() { return .Err(.Framing) }
+            return .Ok(std.bytes.Bytes.into_vec(move out))
+        }
+        out.push_bytes(wire[pos..end])
+        pos = end + 2
+    }
+    .Err(.Framing)
+}
+
+// Read the whole HTTP response from `fd` with nonblocking receive. On
+// WouldBlock, sleep 5 ms and retry; check timeout and cancellation each round.
+// Cap the buffer at the header limit, then at the expected body size (or the
+// request limit plus header room for chunked replies). Find the header end
+// (CRLF CRLF), parse headers, then wait for the exact body length or decode
+// chunks. Closing early or extra bytes for a fixed length is a framing error.
+priv fn receive(fd: std.os.Fd, req: Request, live: std.sync.Mutex<Vec<u64>>) -> Result<Response, LoadError> needs { std.sys.Net, Disk } {
+    let buf = std.bytes.Bytes.new()
+    let head = Headers {}
+    let offset: u64 = 0
+    let scan: u64 = 3
+    loop {
+        if interrupted(req, live) is .Some(e) { return .Err(e) }
+        let cap = if offset == 0 { MAX_HEADER }
+            else if head.chunked { offset + req.limit + MAX_HEADER + 1 }
+            else { offset + head.size + 1 }
+        if buf.len() >= cap { return .Err(.Framing) }
+        let got = std.sys.Net.recv_upto(fd, mut buf, std.num.min(cap - buf.len(), 32768)) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { return .Err(.Connect) }
+                Disk.sleep(5)
+                std.u64.MAX
+            }
+        }
+        if got == 0 { break }
+        if offset == 0 {
+            while scan < buf.len() {
+                if buf.byte(scan) == 10 && buf.byte(scan-1) == 13 && buf.byte(scan-2) == 10 && buf.byte(scan-3) == 13 {
+                    offset = scan + 1
+                    let raw = buf.to_str_range(0, offset - 4) ?? ""
+                    match parse_for(raw, req.purpose) {
+                        .Ok(h) => head = h.clone(),
+                        .Err(e) => { return .Err(e) },
+                    }
+                    if head.size > req.limit { return .Err(.TooLarge) }
+                    break
+                }
+                scan += 1
+            }
+            if offset == 0 && buf.len() == MAX_HEADER { return .Err(.Headers) }
+        }
+        if offset > 0 && !head.chunked && buf.len() > offset + head.size { return .Err(.Framing) }
+    }
+    if head.chunked {
+        let decoded = decode_chunks(buf.view_of()[offset..], req.limit)
+        return match move decoded {
+            .Ok(body) => .Ok(Response { head: move head, body: move body }),
+            .Err(e) => .Err(e),
+        }
+    }
+    if offset == 0 || buf.len() != offset + head.size { return .Err(.Framing) }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(buf.view_of()[offset..])
+    .Ok(Response { head: move head, body: std.bytes.Bytes.into_vec(move body) })
+}
+
+// Open one localhost connection (250 ms connect timeout), send a minimal GET
+// request with Host, Accept, Accept-Encoding: identity, optional Cookie and
+// Connection: close, then receive the response. Only pages, stylesheets and
+// images may use HTTP; scripts, audio and video are denied here.
+priv fn get_once(port: u16, path: str, req: Request, live: std.sync.Mutex<Vec<u64>>) -> Result<Response, LoadError> needs { std.sys.Net, Disk } {
+    let timeout = std.os.Timespec { sec: 0, nsec: 250000000 }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout)) catch {
+        std.sys.IoError { .. } => { return .Err(.Connect) }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let accept = match req.purpose {
+        .Page => "text/plain, text/html", .Sheet => "text/css", .Image => "image/png, image/jpeg",
+        .Script => { return .Err(.Denied) }, .Audio => { return .Err(.Denied) }, .Video => { return .Err(.Denied) },
+    }
+    let cookie = if req.cookie.is_empty() { "" } else { "Cookie: ${req.cookie}\r\n" }
+    let message = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAccept: $accept\r\nAccept-Encoding: identity\r\n${cookie}Connection: close\r\n\r\n"
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => { return .Err(.Connect) } }
+    std.sys.Net.send(fd, message) catch { std.sys.IoError { .. } => { return .Err(.Connect) } }
+    receive(fd, req, live)
+}
+
+// Load one Resource. Internal and fixture addresses finish locally. HTTP
+// addresses are authorized on every redirect hop, with interruption checks.
+// A 200 reply becomes a Resource with its CSP, page cookie (only for HTML
+// pages) and a cache deadline for fresh cookie-free first responses.
+priv fn load_resource(p: Policy, req: Request, live: std.sync.Mutex<Vec<u64>>) -> Result<Resource, LoadError> needs { std.sys.Net, Disk } {
+    let url = req.url.clone()
+    let seen: Vec<str> = []
+    loop {
+        if interrupted(req, live) is .Some(e) { return .Err(e) }
+        let path = match authorize_for(p, url, req.purpose) {
+            .Err(e) => { return .Err(e) },
+            .Ok(.Internal) => { return .Err(.Denied) },
+            .Ok(.Fixture { name }) => { return fixture(p, name, req, live) },
+            .Ok(.Http { path }) => path.clone(),
+        }
+        seen.push(url.clone())
+        let started = std.perf.now_ns()
+        let reply = get_once(p.port, path, req, live)
+        match move reply {
+            .Err(e) => { return .Err(e) },
+            .Ok(r) => {
+                if r.head.status == 200 {
+                    let result = received(req, url, r.head.media, move r.body, 200)
+                    let item = match move result {
+                        .Ok(data) => move data,
+                        .Err(e) => { return .Err(e) },
+                    }
+                    item.policy = r.head.policy
+                    if req.purpose == .Page && item.media == "text/html" { item.cookie = r.head.cookie.clone() }
+                    // Reuse only fresh responses: no redirect, no request cookie
+                    // and an explicit positive max-age.
+                    if r.head.max_age > 0 && req.cookie.is_empty() && seen.len() == 1 {
+                        item.reusable_until = started + r.head.max_age * 1000000000
+                    }
+                    return .Ok(move item)
+                }
+                let target = redirect(p, r.head.location, seen)
+                match move target {
+                    .Err(e) => { return .Err(e) },
+                    .Ok(next) => url = move next,
+                }
+            },
+        }
+    }
+}

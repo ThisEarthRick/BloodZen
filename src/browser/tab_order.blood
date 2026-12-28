@@ -1,0 +1,113 @@
+namespace bloodzen
+
+// Pinned tabs, row order and moves between groups and workspaces. Stored order
+// is display order: pinned tabs first, folder members next, regular tabs last.
+// Every operation swaps rows or moves records, so a ticker's ID never depends
+// on its position and a live page keeps its ID and state when moved.
+
+// Index of a tab ID in stored row order, or `tabs.len()` when absent.
+priv fn tab_row(space: Workspace, id: u64) -> u64 {
+    for row in 0..space.tabs.len() {
+        if space.tabs[row].id == id { return row }
+    }
+    space.tabs.len()
+}
+
+// Number of pinned tabs at the start of the list (the pin group boundary).
+priv fn pinned_count(space: Workspace) -> u64 {
+    for row in 0..space.tabs.len() {
+        if !space.tabs[row].pinned { return row }
+    }
+    space.tabs.len()
+}
+
+// Pin at the end of the pinned group, or unpin at the start of regular tabs.
+// Changing a pin clears folder membership, since pinned tabs are never inside
+// folders. Return false for an unknown tab or while the empty view is active.
+priv fn toggle_tab_pin(mut space: Workspace, id: u64) -> bool {
+    let row = tab_row(space, id)
+    if space.empty_view || row == space.tabs.len() { return false }
+    let boundary = pinned_count(space)
+    let pinned = space.tabs[row].pinned
+    let _moved = reorder_tab(mut space, id, boundary)
+    let target = if pinned { boundary - 1 } else { boundary }
+    space.tabs[target].pinned = !pinned
+    space.tabs[target].folder = 0
+    true
+}
+
+// Clamp a drop gap to its group: pinned tabs stay at or above the boundary,
+// regular tabs stay at or below it. This prevents crossing the pin boundary.
+priv fn group_gap(pinned: bool, boundary: u64, gap: u64) -> u64 {
+    if pinned { std.num.min(boundary, gap) } else { std.num.max(boundary, gap) }
+}
+
+// Move a tab to a gap within its own group (pinned or regular). A gap is
+// numbered before removal: 0 is above the first tab and len is below the last.
+// Swapping neighbors keeps the live page and its ID together. Return false
+// for an unknown tab, an invalid gap or a move that changes nothing.
+priv fn reorder_tab(mut space: Workspace, id: u64, gap: u64) -> bool {
+    let row = tab_row(space, id)
+    if space.empty_view || row == space.tabs.len() || gap > space.tabs.len() { return false }
+    let position = group_gap(space.tabs[row].pinned, pinned_count(space), gap)
+    let target = if position > row { position - 1 } else { position }
+    if row == target { return false }
+    while row != target {
+        let next = if row < target { row + 1 } else { row - 1 }
+        space.tabs.swap(row, next)
+        row = next
+    }
+    true
+}
+
+// Move a tab into another workspace without switching to it. The tab starts as
+// an ungrouped regular tab. An empty workspace already owns a hidden blank
+// navigation target, which the incoming tab replaces.
+priv fn transfer_tab(mut b: Browser, id: u64, destination: u64) -> str {
+    let dst = b.spaces.len()
+    for i in 0..b.spaces.len() {
+        if b.spaces[i].id == destination { dst = i }
+    }
+    return move_workspace_tab(mut b, id, dst, 0)
+}
+
+// Shared move logic for tabs and folder members. Remove the tab, then append
+// it to the destination (a pinned tab returns to the destination's pin group).
+// Keep the requested folder membership. In the source, select a neighbor when
+// the selected tab moved; when the last tab moved, leave a hidden Blank tab
+// and mark the empty view. Refuse at the 64-tab limit if the source would need
+// that new blank tab. Return a status message, or an empty string on no change.
+priv fn move_workspace_tab(mut b: Browser, id: u64, dst: u64, folder: u64) -> str {
+    let src = space_index(b)
+    if src == dst || dst == b.spaces.len() || b.spaces[src].empty_view { return "" }
+    let row = tab_row(b.spaces[src], id)
+    if row == b.spaces[src].tabs.len() { return "" }
+    let last = b.spaces[src].tabs.len() == 1
+    if last && !b.spaces[dst].empty_view && tab_count(b) >= 64 {
+        return "Tab limit reached. Close a tab before moving this workspace’s last tab."
+    }
+    let .Some(tab) = b.spaces[src].tabs.try_remove(row) else { return "" }
+    if b.spaces[dst].empty_view {
+        b.spaces[dst].tabs.clear()
+        b.spaces[dst].empty_view = false
+        b.spaces[dst].selected = id
+    }
+    let pinned = tab.pinned
+    tab.folder = folder
+    b.spaces[dst].tabs.push(move tab)
+    if pinned {
+        let boundary = pinned_count(b.spaces[dst])
+        let _moved = reorder_tab(mut b.spaces[dst], id, boundary)
+    }
+    if last {
+        let blank = allocate_id(mut b)
+        b.spaces[src].tabs.push(make_tab(blank, .Blank))
+        b.spaces[src].selected = blank
+        b.spaces[src].empty_view = true
+    } else if b.spaces[src].selected == id {
+        let next = std.num.min(row, b.spaces[src].tabs.len() - 1)
+        let selected = b.spaces[src].tabs[next].id
+        b.spaces[src].selected = selected
+    }
+    "Moved tab to ${b.spaces[dst].name}."
+}

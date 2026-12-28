@@ -1,0 +1,170 @@
+namespace bloodzen
+
+// Brand mark: one drop of blood above two ripples. The geometry below matches
+// assets/brand/bloodzen.svg (a 128 by 128 view box) so the shell draws the
+// vector artwork at any size without shipping a second kind of the logo.
+priv const BRAND_RED: u32 = 0xffe52b47
+priv const BRAND_DARK: u32 = 0xff060709
+priv const BRAND_UNITS: f64 = 128.0
+
+// GDI+ flat calls for vector painting and application icons. GDI+ is started
+// once by Codec.startup in main before any window is created.
+priv extern service Vector {
+    fn from_hdc(dc: u64, @ptr mut graphics: [u64]) -> i32 = "GdipCreateFromHDC"
+    fn image_graphics(image: u64, @ptr mut graphics: [u64]) -> i32 = "GdipGetImageGraphicsContext"
+    fn smoothing(graphics: u64, mode: i32) -> i32 = "GdipSetSmoothingMode"
+    fn path_new(mode: i32, @ptr mut path: [u64]) -> i32 = "GdipCreatePath"
+    fn path_bezier(path: u64, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, x4: f32, y4: f32) -> i32 = "GdipAddPathBezier"
+    fn path_arc(path: u64, x: f32, y: f32, width: f32, height: f32, start: f32, sweep: f32) -> i32 = "GdipAddPathArc"
+    fn path_line(path: u64, x1: f32, y1: f32, x2: f32, y2: f32) -> i32 = "GdipAddPathLine"
+    fn path_close(path: u64) -> i32 = "GdipClosePathFigure"
+    fn fill(graphics: u64, brush: u64, path: u64) -> i32 = "GdipFillPath"
+    fn solid(color: u32, @ptr mut brush: [u64]) -> i32 = "GdipCreateSolidFill"
+    fn delete_brush(brush: u64) -> i32 = "GdipDeleteBrush"
+    fn delete_path(path: u64) -> i32 = "GdipDeletePath"
+    fn delete_graphics(graphics: u64) -> i32 = "GdipDeleteGraphics"
+    fn bitmap_new(width: i32, height: i32, stride: i32, format: u32, pixels: u64, @ptr mut bitmap: [u64]) -> i32 = "GdipCreateBitmapFromScan0"
+    fn icon_from_bitmap(bitmap: u64, @ptr mut icon: [u64]) -> i32 = "GdipCreateHICONFromBitmap"
+    fn dispose_image(image: u64) -> i32 = "GdipDisposeImage"
+}
+
+// Placement of the 128-unit brand view box on screen: top-left pixel and
+// scale factor (pixels per view-box unit).
+@derive(Copy)
+priv struct BrandMap {
+    x: f64
+    y: f64
+    scale: f64
+}
+
+// Map the view-box origin (x, y) and pixel size to a BrandMap.
+priv fn brand_map(x: i32, y: i32, size: i32) -> BrandMap {
+    BrandMap { x: x.to_f64(), y: y.to_f64(), scale: size.to_f64() / BRAND_UNITS }
+}
+
+// Convert view-box x, y and length values to screen pixels.
+priv fn bx(m: BrandMap, value: f64) -> f32 { (m.x + value * m.scale).to_f32() }
+priv fn by(m: BrandMap, value: f64) -> f32 { (m.y + value * m.scale).to_f32() }
+priv fn bz(m: BrandMap, value: f64) -> f32 { (value * m.scale).to_f32() }
+
+// Add one cubic Bezier curve to a GDI+ path. Return true on success.
+priv fn brand_curve(path: u64, m: BrandMap, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, x4: f64, y4: f64) -> bool needs { Vector } {
+    Vector.path_bezier(path, bx(m, x1), by(m, y1), bx(m, x2), by(m, y2),
+        bx(m, x3), by(m, y3), bx(m, x4), by(m, y4)) == 0
+}
+
+// Drop: M64 16, two cubic shoulders, then a half circle across the bottom.
+// Build that closed path; true when every point is added.
+priv fn brand_drop(path: u64, m: BrandMap) -> bool needs { Vector } {
+    brand_curve(path, m, 64.0, 16.0, 59.0, 32.0, 48.0, 43.0, 48.0, 54.0) &&
+        Vector.path_arc(path, bx(m, 48.0), by(m, 38.0), bz(m, 32.0), bz(m, 32.0), 180.0f32, -180.0f32) == 0 &&
+        brand_curve(path, m, 80.0, 54.0, 80.0, 43.0, 69.0, 32.0, 64.0, 16.0) &&
+        Vector.path_close(path) == 0
+}
+
+// The smooth cubic shorthand in the SVG (S) is expanded to its reflected
+// first control point. Clockwise arcs turn the outer end into an inner one.
+// Build the inner ripple path from eight cubic curves.
+priv fn brand_inner(path: u64, m: BrandMap) -> bool needs { Vector } {
+    brand_curve(path, m, 45.0, 43.0, 32.0, 47.0, 24.0, 54.0, 24.0, 63.0) &&
+        brand_curve(path, m, 24.0, 63.0, 24.0, 76.0, 42.0, 84.0, 64.0, 84.0) &&
+        brand_curve(path, m, 64.0, 84.0, 86.0, 84.0, 104.0, 76.0, 104.0, 63.0) &&
+        brand_curve(path, m, 104.0, 63.0, 104.0, 54.0, 96.0, 47.0, 83.0, 43.0) &&
+        brand_curve(path, m, 83.0, 43.0, 91.0, 48.0, 96.0, 53.0, 96.0, 60.0) &&
+        brand_curve(path, m, 96.0, 60.0, 96.0, 69.0, 81.0, 76.0, 64.0, 76.0) &&
+        brand_curve(path, m, 64.0, 76.0, 47.0, 76.0, 32.0, 69.0, 32.0, 60.0) &&
+        brand_curve(path, m, 32.0, 60.0, 32.0, 53.0, 37.0, 48.0, 45.0, 43.0) &&
+        Vector.path_close(path) == 0
+}
+
+// Build the outer ripple path from eight cubic curves.
+priv fn brand_outer(path: u64, m: BrandMap) -> bool needs { Vector } {
+    brand_curve(path, m, 46.0, 31.0, 21.0, 36.0, 4.0, 50.0, 4.0, 67.0) &&
+        brand_curve(path, m, 4.0, 67.0, 4.0, 89.0, 31.0, 102.0, 64.0, 102.0) &&
+        brand_curve(path, m, 64.0, 102.0, 97.0, 102.0, 124.0, 89.0, 124.0, 67.0) &&
+        brand_curve(path, m, 124.0, 67.0, 124.0, 50.0, 107.0, 36.0, 82.0, 31.0) &&
+        brand_curve(path, m, 82.0, 31.0, 101.0, 38.0, 114.0, 50.0, 114.0, 64.0) &&
+        brand_curve(path, m, 114.0, 64.0, 114.0, 81.0, 91.0, 92.0, 64.0, 92.0) &&
+        brand_curve(path, m, 64.0, 92.0, 37.0, 92.0, 14.0, 81.0, 14.0, 64.0) &&
+        brand_curve(path, m, 14.0, 64.0, 14.0, 50.0, 27.0, 38.0, 46.0, 31.0) &&
+        Vector.path_close(path) == 0
+}
+
+// Create a GDI+ path, build one piece of the mark (0 = drop, 1 = inner
+// ripple, 2 = outer ripple), fill it with the brush, then delete the path.
+priv fn brand_paint_path(graphics: u64, brush: u64, m: BrandMap, kind: i32) -> bool needs { Vector } {
+    let path: Vec<u64> = [0]
+    if Vector.path_new(0, mut path) != 0 || path[0] == 0 { return false }
+    defer { let _deleted = Vector.delete_path(path[0]) }
+    let built = if kind == 0 { brand_drop(path[0], m) } else if kind == 1 { brand_inner(path[0], m) } else { brand_outer(path[0], m) }
+    built && Vector.fill(graphics, brush, path[0]) == 0
+}
+
+// Draw the mark into an existing GDI+ graphics object. Coordinates are pixels.
+// Paint drop, inner ripple and outer ripple in one color. Return false for a
+// missing graphics object or sizes under 4 pixels.
+priv fn paint_mark(graphics: u64, x: i32, y: i32, size: i32, color: u32) -> bool needs { Vector } {
+    if graphics == 0 || size < 4 { return false }
+    let brush: Vec<u64> = [0]
+    if Vector.solid(color, mut brush) != 0 || brush[0] == 0 { return false }
+    defer { let _deleted = Vector.delete_brush(brush[0]) }
+    let m = brand_map(x, y, size)
+    brand_paint_path(graphics, brush[0], m, 0) && brand_paint_path(graphics, brush[0], m, 1) && brand_paint_path(graphics, brush[0], m, 2)
+}
+
+// Draw the mark onto a Windows device context, such as a control's paint DC.
+// Wrap the DC in a GDI+ graphics object, turn on anti-aliasing and paint the
+// mark in brand red.
+priv fn brand_mark(dc: u64, x: i32, y: i32, size: i32) -> bool needs { Vector } {
+    let graphics: Vec<u64> = [0]
+    if Vector.from_hdc(dc, mut graphics) != 0 || graphics[0] == 0 { return false }
+    defer { let _deleted = Vector.delete_graphics(graphics[0]) }
+    let smooth = Vector.smoothing(graphics[0], 4)
+    paint_mark(graphics[0], x, y, size, BRAND_RED) && smooth == 0
+}
+
+// Draw a dark rounded square tile for application icons: four corner arcs
+// (radius 1/5 of the size) joined by four straight lines, filled dark.
+priv fn brand_tile(graphics: u64, size: i32) -> bool needs { Vector } {
+    let brush: Vec<u64> = [0]
+    if Vector.solid(BRAND_DARK, mut brush) != 0 || brush[0] == 0 { return false }
+    defer { let _deleted = Vector.delete_brush(brush[0]) }
+    let path: Vec<u64> = [0]
+    if Vector.path_new(0, mut path) != 0 || path[0] == 0 { return false }
+    defer { let _deleted = Vector.delete_path(path[0]) }
+    let s = size.to_f32()
+    let r = (size / 5).to_f32()
+    let d = r * 2.0
+    let ok = Vector.path_arc(path[0], 0.0, 0.0, d, d, 180.0, 90.0) == 0 &&
+        Vector.path_line(path[0], r, 0.0, s - r, 0.0) == 0 &&
+        Vector.path_arc(path[0], s - d, 0.0, d, d, 270.0, 90.0) == 0 &&
+        Vector.path_line(path[0], s, r, s, s - r) == 0 &&
+        Vector.path_arc(path[0], s - d, s - d, d, d, 0.0, 90.0) == 0 &&
+        Vector.path_line(path[0], s - r, s, r, s) == 0 &&
+        Vector.path_arc(path[0], 0.0, s - d, d, d, 90.0, 90.0) == 0 &&
+        Vector.path_line(path[0], 0.0, s - r, 0.0, r) == 0 &&
+        Vector.path_close(path[0]) == 0
+    ok && Vector.fill(graphics, brush[0], path[0]) == 0
+}
+
+// Build an application icon: the mark on a dark rounded tile. Caller owns the
+// returned HICON and must release it with Win32.destroy_icon.
+// Accept sizes 16-256. Create a transparent ARGB bitmap, paint the tile and
+// red mark with a margin (at least 2 px or 1/8 of the size) and convert it to
+// an HICON. Return 0 on any failure.
+priv fn brand_icon(size: i32) -> u64 needs { Vector } {
+    if size < 16 || size > 256 { return 0 }
+    let bitmap: Vec<u64> = [0]
+    // PixelFormat32bppARGB and a zeroed (transparent) buffer allocated by GDI+.
+    if Vector.bitmap_new(size, size, 0, 0x26200a, 0, mut bitmap) != 0 || bitmap[0] == 0 { return 0 }
+    defer { let _disposed = Vector.dispose_image(bitmap[0]) }
+    let graphics: Vec<u64> = [0]
+    if Vector.image_graphics(bitmap[0], mut graphics) != 0 || graphics[0] == 0 { return 0 }
+    defer { let _deleted = Vector.delete_graphics(graphics[0]) }
+    let _smooth = Vector.smoothing(graphics[0], 4)
+    let margin = std.num.max(2, size / 8)
+    let icon: Vec<u64> = [0]
+    if !brand_tile(graphics[0], size) || !paint_mark(graphics[0], margin, margin, size - margin * 2, BRAND_RED) { return 0 }
+    if Vector.icon_from_bitmap(bitmap[0], mut icon) != 0 || icon[0] == 0 { return 0 }
+    icon[0]
+}

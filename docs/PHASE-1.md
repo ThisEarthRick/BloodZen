@@ -185,6 +185,8 @@ src/
 
 Use the package's existing `bloodzen` namespace until requirements justify separate namespaces/packages. Confirm the pinned language's visibility, file discovery and testing conventions before reorganizing. Create only modules that have a real responsibility and executable or tested behavior. BloodEngine will receive its own implementation modules in Phase 3, after Phase 2 establishes controlled loading.
 
+These paths were the Phase 1 plan. The current tree is in [SPECIFICATIONS section 8](../SPECIFICATIONS.md#8-repository-organization).
+
 ### 5.2 Windows-specific technical risks
 
 | Risk | Mitigation |

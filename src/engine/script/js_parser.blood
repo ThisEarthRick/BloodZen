@@ -1,0 +1,377 @@
+namespace bloodzen
+
+// Tokenizer and parser for BloodEngine's small JavaScript subset. It turns
+// source text into a flat syntax tree (`Vec<JsExpr>`): each node stores its
+// operator or kind in `op`, text in `text` and child node indices in `args`.
+// Parsing checks syntax and bounds before evaluation, so the interpreter only
+// walks valid trees and never needs backtracking.
+
+// Parse a complete script before evaluating it. Syntax trees use stable indices.
+// ScriptError marks any syntax, runtime or limit failure; it has no message.
+@derive(Copy)
+priv struct ScriptError {}
+
+// One syntax node: operator or kind, text payload (name, literal or key) and
+// child node indices.
+priv struct JsExpr {
+    op: str
+    text: str = ""
+    args: Vec<u64> = []
+}
+
+// Parser state: tokens (with an empty end marker), current token index, emitted
+// nodes, module mode and the names exported by a module.
+priv struct JsParser {
+    tokens: Vec<str>
+    pos: u64 = 0
+    code: Vec<JsExpr> = []
+    module: bool = false
+    exports: Vec<str> = []
+}
+
+// True for an ASCII letter, `_` or `$`: the allowed start of a name.
+priv fn js_letter(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == 36 || c == 95 }
+
+// Split source into tokens. Skip whitespace, `//` line comments and `/* */`
+// block comments. Keep quoted strings whole, read identifiers and decimal
+// numbers, and recognize multi-character operators (===, !==, =>, &&, ||, <=,
+// >=). Reject non-ASCII bytes, raw control bytes in strings, tokens over 2048
+// bytes, more than 4096 tokens and source over 32 KiB. Append an empty end
+// marker so parsers can stop at the end without bounds checks.
+priv fn js_tokens(s: str) -> Vec<str> fails { ScriptError } {
+    if s.len() > 32768 { fail ScriptError {} }
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        let c = s.byte(i)
+        i += 1
+        if html_space(c) { continue }
+        if c == 47 && i < s.len() && s.byte(i) == 47 {
+            while i < s.len() && s.byte(i) != 10 && s.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if c == 47 && i < s.len() && s.byte(i) == 42 {
+            i = s.find_from("*/", i + 1) ?? s.len()
+            if i == s.len() { fail ScriptError {} }
+            i += 2
+            continue
+        }
+        if c == 34 || c == 39 {
+            while i < s.len() && s.byte(i) != c {
+                if s.byte(i) == 92 {
+                    if i + 1 >= s.len() || s.byte(i + 1) < 32 { fail ScriptError {} }
+                    i += 2
+                    continue
+                }
+                if s.byte(i) < 32 { fail ScriptError {} }
+                i += 1
+            }
+            if i == s.len() { fail ScriptError {} }
+            i += 1
+        } else if js_letter(c) {
+            while i < s.len() && (js_letter(s.byte(i)) || std.text.is_ascii_digit(s.byte(i))) { i += 1 }
+        } else if std.text.is_ascii_digit(c) {
+            while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+            if i < s.len() && s.byte(i) == 46 {
+                i += 1
+                while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+            }
+        } else if c >= 128 { fail ScriptError {} }
+        else if s[start..].starts_with("===") || s[start..].starts_with("!==") { i += 2 }
+        else if s[start..].starts_with("=>") || s[start..].starts_with("&&") || s[start..].starts_with("||") ||
+            s[start..].starts_with("<=") || s[start..].starts_with(">=") { i += 1 }
+        if i - start > 2048 || tokens.len() >= 4096 { fail ScriptError {} }
+        tokens.push(s[start..i].clone())
+    }
+    tokens.push("")
+    tokens
+}
+
+// Consume the current token when it equals `token`; return whether it matched.
+priv fn js_take(mut p: JsParser, token: str) -> bool {
+    if p.tokens[p.pos] != token { return false }
+    p.pos += 1
+    true
+}
+
+// Consume `token` or fail with ScriptError.
+priv fn js_expect(mut p: JsParser, token: str) fails { ScriptError } {
+    if !js_take(mut p, token) { fail ScriptError {} }
+}
+
+// Read one identifier token: it must start with a name letter and be at most
+// 128 bytes long.
+priv fn js_name(mut p: JsParser) -> str fails { ScriptError } {
+    let name = p.tokens[p.pos].clone()
+    if name.is_empty() || !js_letter(name.byte(0)) || name.len() > 128 { fail ScriptError {} }
+    p.pos += 1
+    name
+}
+
+// Append a syntax node and return its index. Limit the tree to 2048 nodes.
+priv fn js_emit(mut p: JsParser, move expr: JsExpr) -> u64 fails { ScriptError } {
+    let index = p.code.len()
+    if index >= 2048 { fail ScriptError {} }
+    p.code.push(move expr)
+    index
+}
+
+// Operator precedence for expressions (higher binds tighter): assignment 1,
+// || 2, && 3, equality 4, comparison 5, plus and minus 6, multiply, divide and
+// modulo 7. Any other token returns 0, meaning it is not an operator.
+priv fn precedence(op: str) -> u64 {
+    if op == "=" { return 1 }
+    if op == "||" { return 2 }
+    if op == "&&" { return 3 }
+    if op == "===" || op == "!==" { return 4 }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" { return 5 }
+    if op == "+" || op == "-" { return 6 }
+    if op == "*" || op == "/" || op == "%" { return 7 }
+    0
+}
+
+// Parse a function body and emit a `function` node: parameter-name nodes
+// followed by the body node. `{` starts a block body; an arrow without braces
+// gets an implicit `return` of one expression.
+priv fn js_function(mut p: JsParser, depth: u64, arrow: bool, move params: Vec<u64>) -> u64 fails { ScriptError } {
+    let body = if js_take(mut p, "{") { js_block(mut p, depth + 1)? } else {
+        if !arrow { fail ScriptError {} }
+        let value = js_expression(mut p, depth + 1, 1)?
+        js_emit(mut p, JsExpr { op: "return", args: [value] })?
+    }
+    params.push(body)
+    js_emit(mut p, JsExpr { op: "function", args: move params })?
+}
+
+// Decode the supported string escapes in one pass, preserving other UTF-8 bytes.
+// Allowed escapes are \n, \t, \r, \\, \' and \"; any other escape fails.
+priv fn js_unescape(raw: str) -> str fails { ScriptError } {
+    if !raw.contains("\\") { return raw.clone() }
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 92 {
+            if i + 1 >= raw.len() { fail ScriptError {} }
+            if start < i { out.push(raw[start..i].clone()) }
+            let next = raw.byte(i + 1)
+            if next == 110 { out.push("\n") }
+            else if next == 116 { out.push("\t") }
+            else if next == 114 { out.push("\r") }
+            else if next == 92 { out.push("\\") }
+            else if next == 39 { out.push("'") }
+            else if next == 34 { out.push("\"") }
+            else { fail ScriptError {} }
+            i += 2
+            start = i
+            continue
+        }
+        i += 1
+    }
+    if start < raw.len() { out.push(raw[start..].clone()) }
+    out
+}
+
+// Parse one atomic expression: `new` URL or Request, unary -/!/+, a
+// parenthesized expression or arrow parameter list, a function expression, an
+// object literal, a string, number, identifier or single-parameter arrow.
+// Parentheses without `=>` must hold exactly one expression. String literals
+// are unescaped; numbers and names stay as text for the evaluator.
+priv fn js_atom(mut p: JsParser, depth: u64) -> u64 fails { ScriptError } {
+    let t = p.tokens[p.pos].clone()
+    if t.is_empty() { fail ScriptError {} }
+    p.pos += 1
+    if t == "new" {
+        let name = js_name(mut p)?
+        if (name != "URL" && name != "Request") || p.tokens[p.pos] != "(" { fail ScriptError {} }
+        return js_emit(mut p, JsExpr { op: "constructor", text: move name })?
+    }
+    if t == "-" || t == "!" || t == "+" {
+        let x = js_expression(mut p, depth + 1, 8)?
+        return js_emit(mut p, JsExpr { op: "unary", text: move t, args: [x] })?
+    }
+    if t == "(" || t == "function" {
+        if t == "function" { js_expect(mut p, "(")? }
+        let args: Vec<u64> = []
+        if !js_take(mut p, ")") {
+            loop {
+                if args.len() >= 8 { fail ScriptError {} }
+                args.push(js_expression(mut p, depth + 1, 1)?)
+                if js_take(mut p, ")") { break }
+                js_expect(mut p, ",")?
+            }
+        }
+        if t == "(" && !js_take(mut p, "=>") {
+            if args.len() != 1 { fail ScriptError {} }
+            return args[0]
+        }
+        for arg in args {
+            if p.code[arg].op != "name" { fail ScriptError {} }
+        }
+        return js_function(mut p, depth, t == "(", move args)?
+    }
+    if t == "{" {
+        let fields: Vec<u64> = []
+        if !js_take(mut p, "}") {
+            loop {
+                let key = js_name(mut p)?
+                js_expect(mut p, ":")?
+                let value = js_expression(mut p, depth + 1, 1)?
+                fields.push(js_emit(mut p, JsExpr { op: "field", text: move key, args: [value] })?)
+                if js_take(mut p, "}") { break }
+                js_expect(mut p, ",")?
+            }
+        }
+        return js_emit(mut p, JsExpr { op: "object", args: move fields })?
+    }
+    let c = t.byte(0)
+    if c == 34 || c == 39 { return js_emit(mut p, JsExpr { op: "string", text: js_unescape(t[1..t.len()-1].clone())? })? }
+    if std.text.is_ascii_digit(c) { return js_emit(mut p, JsExpr { op: "number", text: move t })? }
+    if !js_letter(c) || t.len() > 128 { fail ScriptError {} }
+    let id = js_emit(mut p, JsExpr { op: "name", text: move t })?
+    if js_take(mut p, "=>") { return js_function(mut p, depth, true, [id])? }
+    id
+}
+
+// Parse an expression by precedence climbing, with a depth limit of 32.
+// Postfix parts (.name, [index], (call args)) bind tighter than binary
+// operators. Calls allow at most 8 arguments. Assignment is right-associative;
+// other operators are left-associative.
+priv fn js_expression(mut p: JsParser, depth: u64, minimum: u64) -> u64 fails { ScriptError } {
+    if depth > 32 { fail ScriptError {} }
+    let left = js_atom(mut p, depth)?
+    loop {
+        if js_take(mut p, ".") {
+            let key = js_name(mut p)?
+            left = js_emit(mut p, JsExpr { op: "member", text: move key, args: [left] })?
+        } else if js_take(mut p, "[") {
+            let key = js_expression(mut p, depth + 1, 1)?
+            js_expect(mut p, "]")?
+            left = js_emit(mut p, JsExpr { op: "index", args: [left, key] })?
+        } else if js_take(mut p, "(") {
+            let args: Vec<u64> = [left]
+            if !js_take(mut p, ")") {
+                loop {
+                    if args.len() > 8 { fail ScriptError {} }
+                    args.push(js_expression(mut p, depth + 1, 1)?)
+                    if js_take(mut p, ")") { break }
+                    js_expect(mut p, ",")?
+                }
+            }
+            left = js_emit(mut p, JsExpr { op: "call", args: move args })?
+        } else {
+            let op = p.tokens[p.pos].clone()
+            let rank = precedence(op)
+            if rank < minimum { return left }
+            p.pos += 1
+            let right = js_expression(mut p, depth + 1, if op == "=" { rank } else { rank + 1 })?
+            left = js_emit(mut p, JsExpr { op: move op, args: [left, right] })?
+        }
+    }
+}
+
+// Parse statements into a block node until `}` or the end marker (at depth 0).
+// Supports if/else, while, for, try/catch, break, continue, let, const,
+// function declarations, return, throw and expression statements, with optional
+// semicolons. At module top level, `export` may precede function or const and
+// records the exported name. Nesting is limited to 32 levels.
+priv fn js_block(mut p: JsParser, depth: u64) -> u64 fails { ScriptError } {
+    if depth > 32 { fail ScriptError {} }
+    let statements: Vec<u64> = []
+    while !p.tokens[p.pos].is_empty() && p.tokens[p.pos] != "}" {
+        if js_take(mut p, ";") { continue }
+        if p.module && depth == 0 && js_take(mut p, "export") {
+            if p.tokens[p.pos] != "function" && p.tokens[p.pos] != "const" { fail ScriptError {} }
+            p.exports.push(p.tokens[p.pos + 1].clone())
+        }
+        let op = p.tokens[p.pos].clone()
+        if op == "if" || op == "while" {
+            p.pos += 1
+            js_expect(mut p, "(")?
+            let test_id = js_expression(mut p, depth + 1, 1)?
+            js_expect(mut p, ")")?
+            js_expect(mut p, "{")?
+            let body = js_block(mut p, depth + 1)?
+            let args: Vec<u64> = [test_id, body]
+            if op == "if" && js_take(mut p, "else") {
+                js_expect(mut p, "{")?
+                args.push(js_block(mut p, depth + 1)?)
+            }
+            statements.push(js_emit(mut p, JsExpr { op: move op, args: move args })?)
+            continue
+        }
+        if op == "for" {
+            p.pos += 1
+            js_expect(mut p, "(")?
+            let init: u64 = 0
+            if p.tokens[p.pos] == "let" || p.tokens[p.pos] == "const" {
+                let kind = p.tokens[p.pos].clone()
+                p.pos += 1
+                let name = js_name(mut p)?
+                js_expect(mut p, "=")?
+                let value = js_expression(mut p, depth + 1, 1)?
+                let fixed: u64 = if kind == "const" { 1 } else { 0 }
+                init = js_emit(mut p, JsExpr { op: "declare", text: move name, args: [value, fixed] })?
+            } else {
+                init = js_expression(mut p, depth + 1, 1)?
+            }
+            js_expect(mut p, ";")?
+            let test_id = js_expression(mut p, depth + 1, 1)?
+            js_expect(mut p, ";")?
+            let update = js_expression(mut p, depth + 1, 1)?
+            js_expect(mut p, ")")?
+            js_expect(mut p, "{")?
+            let body = js_block(mut p, depth + 1)?
+            statements.push(js_emit(mut p, JsExpr { op: "for", args: [init, test_id, update, body] })?)
+            continue
+        }
+        if js_take(mut p, "try") {
+            js_expect(mut p, "{")?
+            let body = js_block(mut p, depth + 1)?
+            js_expect(mut p, "catch")?
+            js_expect(mut p, "(")?
+            let name = js_name(mut p)?
+            js_expect(mut p, ")")?
+            js_expect(mut p, "{")?
+            let handler = js_block(mut p, depth + 1)?
+            statements.push(js_emit(mut p, JsExpr { op: "try", text: move name, args: [body, handler] })?)
+            continue
+        }
+        if op == "break" || op == "continue" {
+            p.pos += 1
+            statements.push(js_emit(mut p, JsExpr { op: move op })?)
+        } else if op == "let" || op == "const" || op == "function" {
+            p.pos += 1
+            let name = js_name(mut p)?
+            let value = if op == "function" {
+                js_expect(mut p, "(")?
+                let params: Vec<u64> = []
+                if !js_take(mut p, ")") {
+                    loop {
+                        if params.len() >= 8 { fail ScriptError {} }
+                        let param = js_name(mut p)?
+                        params.push(js_emit(mut p, JsExpr { op: "name", text: move param })?)
+                        if js_take(mut p, ")") { break }
+                        js_expect(mut p, ",")?
+                    }
+                }
+                js_function(mut p, depth, false, move params)?
+            } else {
+                js_expect(mut p, "=")?
+                js_expression(mut p, depth + 1, 1)?
+            }
+            statements.push(js_emit(mut p, JsExpr { op: "declare", text: move name, args: [value, if op == "const" { 1 } else { 0 }] })?)
+            if op == "function" { continue }
+        } else if op == "return" || op == "throw" {
+            p.pos += 1
+            let value = js_expression(mut p, depth + 1, 1)?
+            statements.push(js_emit(mut p, JsExpr { op: move op, args: [value] })?)
+        } else {
+            statements.push(js_expression(mut p, depth + 1, 1)?)
+        }
+        if !js_take(mut p, ";") && !p.tokens[p.pos].is_empty() && p.tokens[p.pos] != "}" { fail ScriptError {} }
+    }
+    if depth > 0 { js_expect(mut p, "}")? }
+    js_emit(mut p, JsExpr { op: "block", args: move statements })?
+}

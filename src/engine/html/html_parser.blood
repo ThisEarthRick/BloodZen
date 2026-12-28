@@ -1,0 +1,121 @@
+namespace bloodzen
+
+// HTML tree builder. It feeds tokens from html_tokenizer into a Document with
+// stable node IDs. It creates html, head and body up front, keeps a stack of
+// open elements, applies simple recovery rules for common tags, keeps SVG,
+// MathML, templates and raw-text containers inert, records the first <title>,
+// and limits tokens, nesting and stored bytes. It does not run scripts, load
+// resources, style or draw.
+
+// Tags that never have children and do not stay on the open stack.
+priv fn void_tag(tag: str) -> bool {
+    tag == "br" || tag == "meta" || tag == "img" || tag == "link" || tag == "base" ||
+        tag == "hr" || tag == "input" || tag == "source" || tag == "area" || tag == "embed" ||
+        tag == "wbr" || tag == "col" || tag == "track" || tag == "param"
+}
+
+// Pop open elements down to the nearest matching tag. Do not cross template,
+// object, SVG or MathML boundaries. `li` also stops at its containing list so
+// a list cannot be closed by a stray item rule.
+priv fn close_element(doc: Document, mut open: Vec<u64>, name: str) {
+    let i = open.len()
+    while i > 1 {
+        i -= 1
+        let tag = doc.nodes[open[i]].tag.clone()
+        if tag == name {
+            open.truncate(i)
+            return
+        }
+        if tag == "template" || tag == "object" || tag == "svg" || tag == "math" { return }
+        if name == "li" && (tag == "ol" || tag == "ul") { return }
+    }
+}
+
+// Parse complete HTML bytes into a Document. Accept only valid UTF-8 without
+// NUL bytes, turn CRLF and CR into LF, skip a leading BOM and return a tree
+// with form controls connected. Tokens are capped at 32,768, nesting at 128
+// and stored bytes at 8 MiB; cancellation is checked every 64 tokens.
+priv fn parse_html(doc_url: str, bytes: Vec<u8>, cancelled: () -> bool) -> Document fails { EngineLimit } {
+    if bytes.len() > MAX_BODY || bytes.contains(0) { fail EngineLimit {} }
+    let source = std.bytes.to_str(bytes) catch { std.Malformed { .. } => { fail EngineLimit {} } }
+    let s = source.replace("\r\n", "\n").replace("\r", "\n")
+    let doc = Document { url: doc_url.clone() }
+    // Create implicit nodes: 0 = html, 1 = head, 2 = body. The root points to
+    // itself as a sentinel parent; the stack starts in head context.
+    let _root = attach(mut doc, Node { tag: "html", parent: 0 })?
+    let _head = attach(mut doc, Node { tag: "head", parent: 0 })?
+    let _body = attach(mut doc, Node { tag: "body", parent: 0 })?
+    let open: Vec<u64> = [1]
+    let pos: u64 = if s.starts_with("﻿") { 3 } else { 0 }
+    let tokens: u64 = 0
+    let raw = ""
+    loop {
+        if tokens >= 32768 || (tokens % 64 == 0 && cancelled()) { fail EngineLimit {} }
+        let token = next_html(s, mut pos, raw)?
+        tokens += 1
+        if token.kind == .Eof { break }
+        if token.kind == .Comment || token.kind == .Doctype { continue }
+        let inert = doc.nodes[open[open.len() - 1]].inert
+        // End tags leave raw-text mode and close the nearest matching open
+        // element. A </head> switches an implicit head-only stack to body.
+        if token.kind == .End {
+            raw = ""
+            if !inert && token.data == "head" && open[0] == 1 { open = [2] }
+            close_element(doc, mut open, token.data)
+            continue
+        }
+        if token.kind == .Text {
+            if open.len() == 1 && open[0] == 1 {
+                if token.data.trim().is_empty() { continue }
+                open = [2]
+            }
+            // The first title text (up to 256 bytes) becomes the document title.
+            // All other text joins the innermost open element as a #text node.
+            if !inert && raw == "title" && doc.title.is_empty() {
+                let end = token.data.floor_char_boundary(std.num.min(token.data.len(), 256))
+                doc.title = token.data[0..end].clone().trim().replace("\n", " ")
+            }
+            let parent = open[open.len() - 1]
+            let _text = attach(mut doc, Node { tag: "#text", parent, text: move token.data })?
+            continue
+        }
+        let tag = token.data.clone()
+        // Repeated html/head/body tags only contribute attributes the first time.
+        if tag == "html" || tag == "head" || tag == "body" {
+            if inert { continue }
+            let id: u64 = if tag == "html" { 0 } else if tag == "head" { 1 } else { 2 }
+            if doc.nodes[id].attrs.is_empty() {
+                for a in token.attrs { doc.storage += 128 + a.name.len() + a.value.len() }
+                if doc.storage > 8388608 { fail EngineLimit {} }
+                doc.nodes[id].attrs = move token.attrs
+            }
+            if id == 2 && open[0] == 1 { open = [2] }
+            continue
+        }
+        // Visible content before <body> opens body context; hidden tags stay in head.
+        if open.len() == 1 && open[0] == 1 && !hidden_tag(tag) { open = [2] }
+        // Simple recovery: blocks close an open paragraph, list items and links
+        // close an earlier one, headings close headings, and buttons close buttons.
+        if block_tag(tag) { close_element(doc, mut open, "p") }
+        if tag == "li" || tag == "a" { close_element(doc, mut open, tag) }
+        if heading_level(tag) > 0 && heading_level(doc.nodes[open[open.len() - 1]].tag) > 0 {
+            let _heading = open.try_pop()
+        }
+        if tag == "button" { close_element(doc, mut open, tag) }
+        // Attach the new element under the innermost open node. Self-closing
+        // foreign elements stay empty; ordinary void tags never stay open.
+        // Raw-text tags put the tokenizer into text mode until their end tag.
+        let parent = open[open.len() - 1]
+        let id = attach(mut doc, Node { tag: tag.clone(), parent, attrs: move token.attrs })?
+        if token.self_closing && doc.nodes[id].markup != .Html { continue }
+        if !void_tag(tag) {
+            if open.len() >= 128 { fail EngineLimit {} }
+            open.push(id)
+            if tag == "style" || tag == "script" || tag == "title" || tag == "iframe" ||
+                tag == "noscript" || tag == "textarea" || tag == "xmp" { raw = move tag }
+        }
+    }
+    // Link labels to controls, resolve radio groups and check control limits.
+    connect_controls(mut doc)?
+    doc
+}

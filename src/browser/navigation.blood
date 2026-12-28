@@ -1,0 +1,219 @@
+namespace bloodzen
+
+// Navigation and tab history model. A `Tab` is one browser tab: its stable
+// ID, history of committed pages, error and preview text, pending load and
+// engine `Session`. `Page` lists the built-in pages plus a loaded document URL.
+// These functions check addresses, update history and apply worker results.
+// No window, drawing or file code is used here.
+
+// A committed destination: one of three built-in pages, or a loaded document
+// at its final URL.
+@derive(Eq)
+priv enum Page { Welcome, Blank, About, Source { url: str } }
+
+// Tab label used when the document has no HTML title.
+priv fn title(page: Page) -> str {
+    match page {
+        .Welcome => "Welcome",
+        .Blank => "Blank",
+        .About => "About",
+        .Source { url } => url.clone(),
+    }
+}
+
+// Committed URL shown in the address field for a page.
+priv fn address(page: Page) -> str {
+    match page {
+        .Welcome => "bloodzen://welcome",
+        .Blank => "bloodzen://blank",
+        .About => "bloodzen://about",
+        .Source { url } => url.clone(),
+    }
+}
+
+// One committed history step and the scroll offset to restore on revisit.
+priv struct HistoryEntry {
+    page: Page
+    scroll: i32 = 0
+}
+
+// All state for one browser tab: stable ID, folder membership, pin and restore
+// flags, page history and cursor, load/error/view fields, metadata and the
+// engine session that owns the document, styles and layout.
+priv struct Tab {
+    folder: u64 = 0
+    pinned: bool = false
+    resume: bool = false
+    id: u64
+    history: Vec<HistoryEntry>
+    cursor: u64 = 0
+    error: str = ""
+    pending: Pending = Pending {}
+    preview: str = ""
+    metadata: str = ""
+    session: Session = Session {}
+    source_view: bool = false
+    info_view: bool = false
+}
+
+// True when a document is loaded and the user is not viewing its source.
+priv fn rendered(t: Tab) -> bool { !t.session.doc.nodes.is_empty() && !t.source_view }
+
+// Prefer the loaded document's title; otherwise use the page name or URL.
+priv fn tab_title(t: Tab) -> str {
+    if !t.session.doc.title.is_empty() { return t.session.doc.title.clone() }
+    title(current(t))
+}
+
+// Create a tab whose history holds one committed page at cursor 0.
+priv fn make_tab(id: u64, move page: Page) -> Tab {
+    Tab { id, history: [HistoryEntry { page: move page }] }
+}
+
+// The committed page at the history cursor.
+priv fn current(tab: Tab) -> Page { tab.history[tab.cursor].page.clone() }
+
+// True when a Forward entry exists after the cursor.
+priv fn can_forward(tab: Tab) -> bool { tab.cursor + 1 < tab.history.len() }
+
+// An in-flight load: request serial, URL, optional history index to replace
+// (used by reload and Back/Forward), deadline and scheduler flags. `target`
+// keeps the destination history position across redirects.
+priv struct Pending {
+    id: u64 = 0
+    url: str = ""
+    target: Option<u64> = .None
+    deadline: u64 = 0
+    sent: bool = false
+    preparing: bool = false
+}
+
+// Scroll offset to restore when the pending navigation commits. A new page
+// starts at 0. Reload keeps the live scroll of the current entry.
+priv fn target_scroll(tab: Tab) -> i32 {
+    if tab.pending.target is .Some(index) {
+        if index == tab.cursor { return tab.session.scroll }
+        return tab.history[index].scroll
+    }
+    0
+}
+
+// Make a page current and clear transient load, error and view state. A new
+// page discards forward history and appends at the end (evicting the oldest
+// entry at 256). With a target index (Back/Forward/Reload), move the cursor
+// and replace that entry without deleting entries after it.
+priv fn commit(mut tab: Tab, move page: Page, target: Option<u64>) {
+    tab.history[tab.cursor].scroll = tab.session.scroll
+    tab.resume = false
+    tab.pending = Pending {}
+    tab.error = ""
+    tab.preview = ""
+    tab.metadata = ""
+    tab.session = Session {}
+    tab.source_view = false
+    tab.info_view = false
+    if target is .Some(index) {
+        tab.cursor = index
+        tab.history[index].page = move page
+        return
+    }
+    if tab.history[tab.cursor].page == page { return }
+    tab.history.truncate(tab.cursor + 1)
+    if tab.history.len() == 256 {
+        let _old = tab.history.try_remove(0)
+    }
+    tab.history.push(HistoryEntry { page: move page })
+    tab.cursor = tab.history.len() - 1
+}
+
+// Cancel the pending load and show a readable error for its reason.
+priv fn stop(mut t: Tab, reason: LoadError) {
+    t.pending = Pending {}
+    t.error = explain(reason)
+}
+
+// Start navigation to typed input. Input must be printable ASCII, at most
+// 2,048 bytes, and allowed by the launch policy. Built-in addresses commit at
+// once. Fixture and loopback addresses become a pending load; surrounding
+// spaces are refused there. Loading the current URL again means reload, so it
+// targets the current history entry. Every failure leaves the page and history
+// unchanged and records an error.
+priv fn begin(mut t: Tab, p: Policy, id: u64, input: str, target: Option<u64>) {
+    if input.len() > 2048 {
+        stop(mut t, .Denied)
+        return
+    }
+    for c in input.chars() {
+        if c < 32 || c > 126 {
+            stop(mut t, .Denied)
+            return
+        }
+    }
+    let url = input.trim()
+    match authorize(p, url) {
+        .Err(e) => stop(mut t, e),
+        .Ok(.Internal) => {
+            let page = if url == address(.Welcome) { Page.Welcome } else if url == address(.About) { Page.About } else { Page.Blank }
+            commit(mut t, page, target)
+        },
+        .Ok(_) => {
+            if input != url {
+                stop(mut t, .Denied)
+                return
+            }
+            t.error = ""
+            // Decide reload semantics before a redirect can change the final URL.
+            let entry: Option<u64> = if target.is_none() && address(current(t)) == url { .Some(t.cursor) } else { target }
+            t.pending = Pending { id, url: move url, target: entry, deadline: std.perf.now_ns() + 5000000000 }
+        },
+    }
+}
+
+// History movements supported by revisit.
+@derive(Copy)
+priv enum Travel { Back, Forward, Reload }
+
+// Move to the previous or next history entry, or reload the current one.
+// Out-of-range Back/Forward does nothing. The load targets the chosen history
+// index so its scroll offset is restored and no new entry is added.
+priv fn revisit(mut t: Tab, p: Policy, id: u64, action: Travel) {
+    let index = match action {
+        .Back => {
+            if t.cursor == 0 { return }
+            t.cursor - 1
+        },
+        .Forward => {
+            if !can_forward(t) { return }
+            t.cursor + 1
+        },
+        .Reload => t.cursor,
+    }
+    let url = address(t.history[index].page)
+    begin(mut t, p, id, url, .Some(index))
+}
+
+// Apply a worker result to a tab. Replies with a different tab or request ID
+// are stale and ignored. An expired load becomes a timeout. On success, save
+// the document's metadata and preview, commit its final URL and keep the new
+// session. Returns true when this reply matched the tab's pending load.
+priv fn complete(mut t: Tab, move reply: Completion) -> bool {
+    if reply.tab != t.id || reply.id == 0 || t.pending.id != reply.id { return false }
+    if std.perf.now_ns() >= t.pending.deadline {
+        stop(mut t, .Timeout)
+        return true
+    }
+    let target = t.pending.target
+    match move reply.result {
+        .Err(e) => stop(mut t, e),
+        .Ok(doc) => {
+            let kind = if doc.status == 0 { "Fixture" } else { "HTTP ${doc.status}" }
+            let suffix = if doc.truncated { " | Preview truncated" } else { "" }
+            let meta = "$kind | ${doc.media} | ${doc.encoding} | ${doc.bytes.len()} bytes$suffix"
+            commit(mut t, Page.Source { url: move doc.url }, target)
+            t.preview = move doc.preview
+            t.metadata = move meta
+            t.session = move reply.session
+        },
+    }
+    true
+}

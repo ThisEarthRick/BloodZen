@@ -6,11 +6,17 @@ Package {
             "CreateFileW", "GetFileInformationByHandle", "GetFileType", "GetDriveTypeW",
             "GetFinalPathNameByHandleW", "CloseHandle", "ReadFile", "SetTimer", "Sleep",
             "bz_window",
+            "SetCapture", "GetCapture", "ReleaseCapture", "ScreenToClient",
+            "CreatePopupMenu", "AppendMenuW", "TrackPopupMenuEx", "DestroyMenu",
+            "LoadCursorW", "SetCursor", "IsChild",
+            "SystemParametersInfoW", "BeginDeferWindowPos", "DeferWindowPos", "EndDeferWindowPos", "KillTimer",
+            "RoundRect", "SetDCPenColor", "CreateRoundRectRgn", "SetWindowRgn",
             "BeginPaint", "EndPaint", "InvalidateRect", "GetDlgCtrlID", "GetFocus",
             "SetBkColor", "SetDCBrushColor", "DrawTextW", "DwmSetWindowAttribute",
             "GetWindowLongPtrW", "SetWindowLongPtrW", "GetCursorPos", "WindowFromPoint",
             "WSAStartup", "WSACleanup", "GetAddrInfoW", "FreeAddrInfoW",
-            "GetModuleFileNameW", "CreateAppContainerProfile", "DeleteAppContainerProfile", "FreeSid",
+            "GetModuleFileNameW", "CreatePipe", "SetHandleInformation", "GetStdHandle",
+            "CreateAppContainerProfile", "DeleteAppContainerProfile", "FreeSid",
             "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList",
             "LocalAlloc", "LocalFree", "CreateProcessW", "OpenProcessToken", "GetTokenInformation",
             "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject",
@@ -21,6 +27,12 @@ Package {
             "GdiplusStartup", "GdiplusShutdown", "SHCreateMemStream", "IUnknown_AtomicRelease",
             "GdipCreateBitmapFromStream", "GdipGetImageWidth", "GdipGetImageHeight",
             "GdipBitmapGetPixel", "GdipDisposeImage", "StretchDIBits",
+            "GdipCreateFromHDC", "GdipGetImageGraphicsContext", "GdipSetSmoothingMode",
+            "GdipCreatePath", "GdipAddPathBezier", "GdipAddPathArc", "GdipAddPathLine",
+            "GdipClosePathFigure", "GdipFillPath", "GdipFillRectangle", "GdipCreateSolidFill",
+            "GdipDeleteBrush", "GdipDeletePath", "GdipDeleteGraphics",
+            "GdipCreateBitmapFromScan0", "GdipCreateHICONFromBitmap",
+            "DestroyIcon", "SetWindowTheme",
             "CreateDirectoryW", "GetLastError", "WriteFile", "FlushFileBuffers", "MoveFileExW", "DeleteFileW",
             "PlaySoundW", "SaveDC", "IntersectClipRect", "RestoreDC",
             "GetDC", "ReleaseDC", "CreateCompatibleDC", "CreateCompatibleBitmap",
@@ -52,7 +64,7 @@ Package {
             "GetKeyState",
             "GetDpiForWindow"
         ]
-        windows: Link { libs: ["user32", "comctl32", "gdi32", "dwmapi", "kernel32", "gdiplus", "shlwapi", "winmm", "winhttp", "userenv", "advapi32", "ws2_32"] }
+        windows: Link { libs: ["user32", "comctl32", "gdi32", "dwmapi", "kernel32", "gdiplus", "shlwapi", "winmm", "winhttp", "userenv", "advapi32", "ws2_32", "uxtheme"] }
     }
     toolchain: "0.0.23"
 }

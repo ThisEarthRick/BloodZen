@@ -1,0 +1,181 @@
+namespace bloodzen
+
+// Load controller for the browser. The UI thread calls `pump` to start bounded
+// background loads and `accept_reply` or `accept_data` to deliver results.
+// It tracks live request IDs and deadlines so closed, replaced or stale work
+// cannot change newer state. No window code is used here.
+
+// Deliver a finished load to its tab. If the tab completed without error, add
+// its committed URL to history. Return true only when the tab belongs to the
+// active workspace, so the caller knows whether the visible page may have changed.
+priv fn accept_reply(mut b: Browser, move reply: Completion) -> bool {
+    for i in 0..b.spaces.len() {
+        for j in 0..b.spaces[i].tabs.len() {
+            if b.spaces[i].tabs[j].id == reply.tab {
+                // Even a background tab has a visible title in this workspace.
+                let visible = b.active == b.spaces[i].id
+                let accepted = complete(mut b.spaces[i].tabs[j], move reply)
+                if accepted && b.spaces[i].tabs[j].error.is_empty() {
+                    let url = address(current(b.spaces[i].tabs[j]))
+                    record_visit(mut b.library, url)
+                }
+                return accepted && visible
+            }
+        }
+    }
+    false
+}
+
+// Extra two seconds given to a worker to parse and style HTML after the bytes arrive.
+priv const PREPARE_NS: u64 = 2000000000
+
+// When a worker reports that bytes finished loading, extend that tab's pending
+// deadline once so document preparation can finish. The load ID must match.
+priv fn start_preparing(mut b: Browser, tab: u64, id: u64, loaded: u64) {
+    for i in 0..b.spaces.len() {
+        for j in 0..b.spaces[i].tabs.len() {
+            if b.spaces[i].tabs[j].id != tab { continue }
+            let pending = b.spaces[i].tabs[j].pending.clone()
+            if pending.id == id && id != 0 && !pending.preparing && loaded < pending.deadline {
+                b.spaces[i].tabs[j].pending.preparing = true
+                b.spaces[i].tabs[j].pending.deadline = loaded + PREPARE_NS
+            }
+            return
+        }
+    }
+}
+
+// Sum the estimated retained bytes of all open document sessions. The caller
+// uses it to enforce the browser-wide memory budget before accepting a page.
+priv fn used_memory(b: Browser) -> u64 {
+    let used: u64 = 0
+    for space in b.spaces {
+        for t in space.tabs { used += retained(t.session) }
+    }
+    used
+}
+
+// One scheduler tick on the UI thread. Publish the IDs of live loads and
+// script data requests, expire timed-out loads, start at most four queued
+// loads, stop new work with Busy when four are running, and queue at most one
+// fixture data request for the active document. Return true when the active
+// page's pending state changed and the shell must refresh.
+// Only the UI thread mutates tabs. Workers see immutable requests and a
+// synchronized set of live IDs. Closing a tab removes its ID on the next tick.
+priv fn pump(mut b: Browser, jobs: std.sync.Channel<Request>, live: std.sync.Mutex<Vec<u64>>) -> bool {
+    let changed = false
+    // Reserve slots for requests already running before considering new tabs.
+    let ids: Vec<u64> = []
+    let now = std.perf.now_ns()
+    let count: u64 = 0
+    for space in b.spaces {
+        for t in space.tabs {
+            if t.session.scripts.data_id != 0 && now < t.session.scripts.data_deadline {
+                ids.push(t.session.scripts.data_id)
+                count += 1
+            }
+            if t.pending.sent && now < t.pending.deadline {
+                ids.push(t.pending.id)
+                if !t.pending.preparing { count += 1 }
+            }
+        }
+    }
+    live.with { mut active => active = ids.clone() }
+    for i in 0..b.spaces.len() {
+        for j in 0..b.spaces[i].tabs.len() {
+            let id = b.spaces[i].tabs[j].pending.id
+            if id != 0 {
+                let expired = now >= b.spaces[i].tabs[j].pending.deadline
+                let queued = b.spaces[i].tabs[j].pending.sent
+                if expired || (!queued && count >= 4) {
+                    let e = if expired { LoadError.Timeout } else { LoadError.Busy }
+                    stop(mut b.spaces[i].tabs[j], e)
+                    if b.active == b.spaces[i].id && b.spaces[i].selected == b.spaces[i].tabs[j].id {
+                        changed = true
+                    }
+                } else if !queued {
+                    let req = Request {
+                        tab: b.spaces[i].tabs[j].id, id,
+                        url: b.spaces[i].tabs[j].pending.url.clone(),
+                        deadline: b.spaces[i].tabs[j].pending.deadline,
+                    }
+                    // Publish authorization before the worker can dequeue it.
+                    live.with { mut active => active.push(id) }
+                    if jobs.try_send(move req).is_ok() {
+                        b.spaces[i].tabs[j].pending.sent = true
+                        count += 1
+                    } else {
+                        // A cancelled job may still occupy the queue. Retry next tick.
+                        live.with { mut active => { let _last = active.try_pop() } }
+                    }
+                }
+            }
+        }
+    }
+    let i = space_index(b)
+    let j = tab_index(b.spaces[i])
+    if count < 4 && b.spaces[i].tabs[j].pending.id == 0 {
+        let serial = b.serial + 1
+        if queue_data(mut b.spaces[i].tabs[j], b.policy, serial, jobs, live, now) { b.serial = serial }
+    }
+    changed
+}
+
+// Queue the next text data request for a script in the active tab. Only a
+// trusted fixture document may fetch sibling .txt files, only within the
+// remaining script allowance, and only one request at a time. A new request
+// gets a fresh serial and deadline. A later session has no matching ID, so a
+// late reply cannot change it or create a navigation entry. Return true when
+// a request was queued.
+priv fn queue_data(mut t: Tab, p: Policy, serial: u64, jobs: std.sync.Channel<Request>,
+    live: std.sync.Mutex<Vec<u64>>, now: u64) -> bool {
+    if t.session.scripts.failed || t.session.scripts.response.is_some() { return false }
+    if t.session.scripts.data_id != 0 {
+        if now >= t.session.scripts.data_deadline { t.session.scripts.failed = true }
+        return false
+    }
+    let index = t.session.scripts.completed
+    if index >= t.session.scripts.state.requests.len() { return false }
+    let name = t.session.scripts.state.requests[index].clone()
+    if !t.session.doc.policy.connect || !script_permission(p, t.session.doc.url) || !fixture_name(name) || !name.ends_with(".txt") ||
+        index >= t.session.scripts.allowance || t.session.scripts.remaining == 0 {
+        t.session.scripts.failed = true
+        return false
+    }
+    let deadline = now + 5000000000
+    let req = Request { tab: t.id, id: serial, data_only: true, url: "bloodzen://fixture/$name",
+        limit: std.num.min(8192, t.session.scripts.remaining), deadline }
+    live.with { mut ids => ids.push(serial) }
+    if jobs.try_send(move req).is_err() {
+        live.with { mut ids => { let _last = ids.try_pop() } }
+        return false
+    }
+    t.session.scripts.data_id = serial
+    t.session.scripts.data_deadline = deadline
+    true
+}
+
+// Deliver a worker reply for a script data request. The tab, request ID,
+// expected fixture URL, media type, size and deadline must all match the
+// active request. Any failure marks the script as failed.
+priv fn accept_data(mut b: Browser, tab: u64, id: u64, move result: Result<Resource, LoadError>) {
+    for space in mut b.spaces {
+        for t in mut space.tabs {
+            if t.id != tab || id == 0 || t.session.scripts.data_id != id { continue }
+            t.session.scripts.data_id = 0
+            if result is .Ok(data) {
+                let index = t.session.scripts.completed
+                if index < t.session.scripts.state.requests.len() &&
+                    data.url == "bloodzen://fixture/${t.session.scripts.state.requests[index]}" &&
+                    data.bytes.len() <= t.session.scripts.remaining && data.media == "text/plain" &&
+                    !data.truncated && std.perf.now_ns() < t.session.scripts.data_deadline {
+                    t.session.scripts.remaining -= data.bytes.len()
+                    t.session.scripts.response = .Some(data.preview.clone())
+                    return
+                }
+            }
+            t.session.scripts.failed = true
+            return
+        }
+    }
+}

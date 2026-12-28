@@ -1,0 +1,50 @@
+namespace bloodzen
+
+// Brand mark tests: render the vector mark and icon tile into bitmaps and check
+// key pixels and icon size limits.
+
+// Start GDI+ and render the mark and tile into 64x64 ARGB bitmaps. Check opaque
+// crimson inside the drop, transparent corners, the icon's dark tile and red
+// mark, and that only icon sizes 16-256 succeed.
+@target(os: "windows")
+test "brand mark rasterizes and produces a window icon" {
+    provide { std.sys.Host, Codec } {
+        let token: Vec<u64> = [0]
+        assert Codec.startup(mut token, CodecOptions {}, 0) == 0
+        let key = token[0]
+        defer Codec.shutdown(key)
+        provide { Vector, Win32 } {
+            let bitmap: Vec<u64> = [0]
+            assert Vector.bitmap_new(64, 64, 0, 0x26200a, 0, mut bitmap) == 0 && bitmap[0] != 0
+            defer { let _disposed = Vector.dispose_image(bitmap[0]) }
+            let graphics: Vec<u64> = [0]
+            assert Vector.image_graphics(bitmap[0], mut graphics) == 0 && graphics[0] != 0
+            defer { let _deleted = Vector.delete_graphics(graphics[0]) }
+            let _smooth = Vector.smoothing(graphics[0], 4)
+            assert paint_mark(graphics[0], 0, 0, 64, BRAND_RED)
+            let color: Vec<u32> = [0]
+            // Inside the drop: opaque crimson. Corners stay transparent.
+            assert Codec.pixel(bitmap[0], 31, 28, mut color) == 0
+            assert color[0] / 16777216 == 255
+            assert color[0] / 65536 % 256 > 200 && color[0] / 256 % 256 < 120 && color[0] % 256 < 140
+            assert Codec.pixel(bitmap[0], 1, 1, mut color) == 0 && color[0] / 16777216 == 0
+            assert Codec.pixel(bitmap[0], 32, 47, mut color) == 0 && color[0] / 16777216 == 255
+            let icon = brand_icon(32)
+            assert icon != 0
+            assert brand_icon(8) == 0 && brand_icon(300) == 0
+            let _destroyed = Win32.destroy_icon(icon)
+            // Icon tile: rounded dark square with transparent outside corners.
+            let tile_bitmap: Vec<u64> = [0]
+            assert Vector.bitmap_new(64, 64, 0, 0x26200a, 0, mut tile_bitmap) == 0 && tile_bitmap[0] != 0
+            defer { let _disposed = Vector.dispose_image(tile_bitmap[0]) }
+            let tile_graphics: Vec<u64> = [0]
+            assert Vector.image_graphics(tile_bitmap[0], mut tile_graphics) == 0 && tile_graphics[0] != 0
+            defer { let _deleted = Vector.delete_graphics(tile_graphics[0]) }
+            let _tile_smooth = Vector.smoothing(tile_graphics[0], 4)
+            assert brand_tile(tile_graphics[0], 64) && paint_mark(tile_graphics[0], 8, 8, 48, BRAND_RED)
+            assert Codec.pixel(tile_bitmap[0], 0, 0, mut color) == 0 && color[0] / 16777216 == 0
+            assert Codec.pixel(tile_bitmap[0], 4, 32, mut color) == 0 && color[0] == BRAND_DARK
+            assert Codec.pixel(tile_bitmap[0], 32, 30, mut color) == 0 && color[0] / 65536 % 256 > 200
+        }
+    }
+}

@@ -1,0 +1,157 @@
+namespace bloodzen
+
+// Sidebar visibility, hover peeking, resizing and mode state. The sidebar can
+// be pinned (part of layout), hidden, or peeking as an overlay. Hovering the
+// left edge shows the overlay; leaving hides it after a short delay.
+
+// The window mirrors the saved width for drawing. Only the pinned preference
+// and requested width are persisted, never the temporary overlay or slide.
+// Sidebar modes stored in the sidebar panel's user data: PINNED is part of
+// layout, HIDDEN and PEEK overlay the page.
+priv const PINNED: i64 = 0
+priv const HIDDEN: i64 = 1
+priv const PEEK: i64 = 2
+
+// Per-window sidebar interaction state: animation slide, splitter drag state
+// (with grab x), leave counter, keyboard focus flag and hover state.
+@derive(Copy)
+priv struct SidebarInput {
+    slide: SidebarSlide = SidebarSlide {}
+    dragging: bool = false
+    grab: i32 = 0
+    leave_ticks: i32 = 0
+    keyboard: bool = false
+    hot: bool = false
+}
+
+// Current sidebar mode from the sidebar panel's user data.
+priv fn sidebar_mode(w: u64) -> i64 needs { Win32 } {
+    Win32.user_data(Win32.child(w, SIDE_PANEL), -21)
+}
+
+// Clamp the sidebar width in logical pixels. Default width is a quarter of the
+// window (204-240 px); a preferred width is clamped to 204..min(440, width-376).
+priv fn limited_sidebar(width: i32, preferred: i32) -> i32 {
+    let limit = std.num.clamp(width - 376, 204, 440)
+    if preferred == 0 { sidebar_width(width) } else { std.num.clamp(preferred, 204, limit) }
+}
+
+// Sidebar width for this window, using the saved width in the splitter's user
+// data.
+priv fn current_sidebar(w: u64, width: i32) -> i32 needs { Win32 } {
+    limited_sidebar(width, Win32.user_data(Win32.child(w, SPLITTER), -21).to_i32())
+}
+
+// Logical x where the page starts: after a pinned sidebar, or 9 px when the
+// sidebar overlays it.
+priv fn page_left(mode: i64, side: i32) -> i32 {
+    if mode == PINNED { side + 1 } else { 9 }
+}
+
+// True when the mouse cursor is over the given window.
+priv fn pointer_over(child: u64) -> bool needs { Win32 } {
+    let point = Vec.filled<u64>(1, 0)
+    Win32.cursor(mut point) != 0 && Win32.at_point(point[0]) == child
+}
+
+// True for control IDs that belong to the sidebar and hide with it: the
+// navigation, address, workspace and tab controls, labels, STAR to SETTINGS,
+// sidebar panel, splitter and new-folder button.
+priv fn sidebar_control(id: i32) -> bool {
+    (id >= BACK && id <= CLOSE) || id == SPACE_LABEL || id == NAME_LABEL || id == SHOW_TABS ||
+        (id >= STAR && id <= SETTINGS) || id == SIDE_PANEL || id == SPLITTER || id == NEW_FOLDER
+}
+
+// Switch the sidebar to `mode`. When hiding while keyboard focus is in a
+// sidebar control, move focus to the toggle button. Store the mode, update the
+// toggle caption, show or hide each sidebar control for the current panel and
+// editor state, lay out the window, and redraw the page when the layout width
+// changed between pinned and other modes.
+priv fn set_sidebar(w: u64, mut b: Browser, mode: i64) -> bool needs { Win32, TextMetrics } {
+    let previous = sidebar_mode(w)
+    if previous == mode { return true }
+    let toggle = Win32.child(w, TOGGLE_SIDE)
+    if mode == HIDDEN && sidebar_control(Win32.control_id(Win32.focused())) {
+        let _focus = Win32.focus(toggle)
+    }
+    let _old = Win32.set_data(Win32.child(w, SIDE_PANEL), -21, mode)
+    if !set_text(toggle, if mode == PINNED { "Collapse sidebar" } else { "Pin sidebar" }) { return false }
+    for id in 1..=NEW_FOLDER.to_u64() {
+        let control = id.to_i32()
+        if !sidebar_control(control) { continue }
+        let visible = mode != HIDDEN && (control != CLOSE || b.panel != .Tabs) &&
+            (control != NEW_FOLDER || b.panel == .Tabs) &&
+            (control != TABS || b.panel != .Tabs || !b.spaces[space_index(b)].empty_view || !b.spaces[space_index(b)].folders.is_empty()) &&
+            ((control != NAME && control != CREATE) || editing_space(w))
+        let _show = Win32.show(Win32.child(w, control), if visible { 5 } else { 0 })
+    }
+    if !layout(w) { return false }
+    if previous == PINNED || mode == PINNED { redraw(w, mut b) }
+    true
+}
+
+// Timer tick for sidebar hover behavior. End a splitter drag when capture is
+// lost and update the splitter highlight. In pinned mode, while a mouse is
+// captured or while sliding, do nothing else. If hidden and the cursor is in
+// the left 10 px inside the window, start a PEEK slide. If peeking and the
+// cursor stays inside the sidebar (width + 4 px), stay open; while editing the
+// address or name, or with keyboard focus in the sidebar, stay open too.
+// Otherwise count five ticks outside the sidebar, then slide it hidden.
+priv fn sidebar_tick(w: u64, mut b: Browser, mut input: SidebarInput) -> bool needs { Win32, TextMetrics } {
+    let splitter = Win32.child(w, SPLITTER)
+    let capture = Win32.captured()
+    if input.dragging && capture != splitter { input.dragging = false }
+    let hot = input.dragging || pointer_over(splitter)
+    if hot != input.hot {
+        input.hot = hot
+        repaint(splitter)
+    }
+    let mode = sidebar_mode(w)
+    if mode == PINNED || capture != 0 || input.slide.active { return true }
+    let point = Vec.filled<u64>(1, 0)
+    if Win32.cursor(mut point) == 0 { return true }
+    let target = Win32.at_point(point[0])
+    let inside = target == w || Win32.is_child(w, target) != 0
+    let d = Win32.dpi(w).to_i32()
+    let client = Rect {}
+    if d == 0 || Win32.bounds(w, mut client) == 0 || Win32.to_client(w, mut point) == 0 { return true }
+    let x = point[0] % 4294967296
+    let side = current_sidebar(w, client.right * 96 / d)
+    if mode == HIDDEN {
+        if inside && x < pixels(10, d).to_u64() {
+            input.leave_ticks = 0
+            input.keyboard = false
+            return slide_sidebar(w, mut b, mut input.slide, PEEK)
+        }
+        return true
+    }
+    if inside && x < pixels(side + 4, d).to_u64() {
+        input.leave_ticks = 0
+        input.keyboard = false
+        return true
+    }
+    let focus = Win32.control_id(Win32.focused())
+    if focus == NAME || focus == ADDRESS || (input.keyboard && sidebar_control(focus)) { return true }
+    input.leave_ticks += 1
+    if input.leave_ticks < 5 { return true }
+    slide_sidebar(w, mut b, mut input.slide, HIDDEN)
+}
+
+// Resize the sidebar by dragging the splitter. Convert the pointer movement
+// to logical pixels, clamp the new width, save it in library.sidebar_width and
+// the splitter's user data, lay out the window and redraw if the sidebar is
+// pinned. Return false if window bounds or DPI cannot be read.
+priv fn resize_sidebar(w: u64, mut b: Browser, x: i32, grab: i32) -> bool needs { Win32, TextMetrics } {
+    let client = Rect {}
+    let d = Win32.dpi(w).to_i32()
+    if d == 0 || Win32.bounds(w, mut client) == 0 { return false }
+    let width = client.right * 96 / d
+    let side = current_sidebar(w, width)
+    let next = limited_sidebar(width, std.num.max(1, side + (x - grab) * 96 / d))
+    if next == side { return true }
+    b.library.sidebar_width = next
+    let _old = Win32.set_data(Win32.child(w, SPLITTER), -21, next.to_i64())
+    if !layout(w) { return false }
+    if sidebar_mode(w) == PINNED { redraw(w, mut b) }
+    true
+}

@@ -1,0 +1,251 @@
+namespace bloodzen
+
+// AppContainer parser probe used only for the Windows isolation smoke check.
+// The parent creates a temporary AppContainer profile, a job object with a
+// 128 MiB memory and single-process limit, a one-way pipe and a suspended
+// child process (BloodZen --parser-probe). The child has no network capability,
+// gets only one inherited pipe handle, parses one fixed HTML message with the
+// engine and exits. This is a verification tool, never a fallback or sandbox
+// for untrusted browsing.
+
+// A disposable verification process, never a fallback for untrusted browsing.
+// The parent sends one length-bounded test message over a single inherited
+// stdin pipe. No profile, socket or UI handles are inherited.
+// Win32 bindings for the probe: module path, pipes, AppContainer profile/SID,
+// process attributes, job object, process creation and token queries.
+priv extern service Isolation {
+    fn filename(module: u64, @ptr mut path: [u16], size: u32) -> u32 = "GetModuleFileNameW"
+    fn pipe(@ptr mut read: [u64], @ptr mut write: [u64], @ptr attrs: [u64], size: u32) -> i32 = "CreatePipe"
+    fn inherit(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn standard(which: u32) -> u64 = "GetStdHandle"
+    fn last_error() -> u32 = "GetLastError"
+    fn create(@ptr name: [u16], @ptr label: [u16], @ptr description: [u16], caps: u64, count: u32, @ptr mut sid: [u64]) -> i32 = "CreateAppContainerProfile"
+    fn remove(@ptr name: [u16]) -> i32 = "DeleteAppContainerProfile"
+    fn free_sid(sid: u64) -> u64 = "FreeSid"
+    fn alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    fn free(address: u64) -> u64 = "LocalFree"
+    fn init(list: u64, count: u32, flags: u32, @ptr mut size: [u64]) -> i32 = "InitializeProcThreadAttributeList"
+    fn update(list: u64, flags: u32, key: u64, @ptr data: [u64], size: u64, old: u64, returned: u64) -> i32 = "UpdateProcThreadAttribute"
+    fn delete_list(list: u64) = "DeleteProcThreadAttributeList"
+    fn job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn limits(job: u64, kind: u32, @ptr data: [u64], size: u32) -> i32 = "SetInformationJobObject"
+    fn launch(@ptr app: [u16], @ptr mut command: [u16], security: u64, thread: u64, inherit: i32,
+        flags: u32, @ptr env: [u16], cwd: u64, @ptr startup: [u64], @ptr mut info: [u64]) -> i32 = "CreateProcessW"
+    fn assign(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn resume(thread: u64) -> u32 = "ResumeThread"
+    fn wait(process: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn code(process: u64, @ptr mut result: [u32]) -> i32 = "GetExitCodeProcess"
+    fn stop(process: u64, code: u32) -> i32 = "TerminateProcess"
+    fn token(process: u64, access: u32, @ptr mut result: [u64]) -> i32 = "OpenProcessToken"
+    fn inspect(token: u64, kind: u32, @ptr mut result: [u32], size: u32, @ptr mut used: [u32]) -> i32 = "GetTokenInformation"
+}
+
+// Free an AppContainer SID (FreeSid).
+priv fn free_identity(sid: u64) needs { Isolation } { let _result = Isolation.free_sid(sid) }
+// Free a LocalAlloc buffer.
+priv fn free_list(list: u64) needs { Isolation } { let _result = Isolation.free(list) }
+// Keep an FFI buffer alive so its pointer stays valid for the system call. It
+// does nothing.
+priv fn keep_capabilities(_data: Vec<u64>) {}
+
+// Delete the temporary AppContainer profile; report failure to stderr.
+priv fn remove_container(name: str) needs { Isolation, std.sys.Stdio } {
+    if Isolation.remove(std.sys.utf8_to_utf16_nul(name)) != 0 {
+        std.sys.Stdio.eprintln("Could not remove temporary AppContainer $name")
+    }
+}
+
+// True when the process token has TokenIsAppContainer (29) set. Open the token
+// with TOKEN_QUERY (8) and close it afterwards.
+priv fn in_container(process: u64) -> bool needs { Isolation, Disk } {
+    let token: Vec<u64> = [0]
+    if Isolation.token(process, 8, mut token) == 0 { return false }
+    defer release_file(token[0])
+    let flag: Vec<u32> = [0]
+    let used: Vec<u32> = [0]
+    // TokenIsAppContainer
+    Isolation.inspect(token[0], 29, mut flag, 4, mut used) != 0 && used[0] == 4 && flag[0] == 1
+}
+
+// Maximum HTML size accepted by the probe (4 KiB).
+priv const PROBE_LIMIT: u64 = 4096
+
+// Read exactly the requested bytes from the inherited pipe. Short reads fail.
+// Read in 256-byte chunks; fail on a closed pipe, failed read or oversized
+// count.
+priv fn probe_read(h: u64, mut dst: Vec<u8>, n: u64) -> bool needs { Disk } {
+    if n > dst.len() { return false }
+    let chunk = Vec.filled<u8>(256, 0)
+    let count: Vec<u32> = [0]
+    let done: u64 = 0
+    while done < n {
+        let want = std.num.min(256, n - done)
+        if Disk.read(h, mut chunk, want.to_u32(), mut count, 0) == 0 || count[0] == 0 ||
+            count[0].to_u64() > want { return false }
+        for i in 0..count[0].to_u64() { dst[done + i] = chunk[i] }
+        done += count[0].to_u64()
+    }
+    true
+}
+
+// One 4-byte big-endian length followed by that many UTF-8 HTML bytes.
+// Child side: verify AppContainer membership (exit 41) and stdin (42). Read the
+// length (45), reject 0 or over 4 KiB (46), read the body (47) and require EOF
+// with no extra byte (48; accepted read error is ERROR_BROKEN_PIPE 109). Parse
+// with `about:blank`, require title "Probe" (43), compute styles (44), exit 0.
+priv fn parser_probe() -> u8 needs { Isolation, Disk } {
+    if !in_container(std.u64.MAX) { return 41 }
+    let input = Isolation.standard(0xfffffff6)
+    if input == 0 || input == std.u64.MAX { return 42 }
+    let header = Vec.filled<u8>(4, 0)
+    if !probe_read(input, mut header, 4) { return 45 }
+    let length = header[0].to_u64() * 16777216 + header[1].to_u64() * 65536 +
+        header[2].to_u64() * 256 + header[3].to_u64()
+    if length == 0 || length > PROBE_LIMIT { return 46 }
+    let body = Vec.filled<u8>(length, 0)
+    if !probe_read(input, mut body, length) { return 47 }
+    // The parent closes the write end. A pipe reports ERROR_BROKEN_PIPE at EOF;
+    // any byte after the message or any other read error is rejected.
+    let tail = Vec.filled<u8>(1, 0)
+    let got: Vec<u32> = [0]
+    if Disk.read(input, mut tail, 1, mut got, 0) != 0 {
+        if got[0] != 0 { return 48 }
+    } else if Isolation.last_error() != 109 { return 48 }
+    let result = try parse_html("about:blank", body) { false }
+    let .Ok(doc) = result else { return 49 }
+    if doc.title != "Probe" { return 43 }
+    let styles = try compute_styles(doc) { false }
+    if styles.is_ok() { 0 } else { 44 }
+}
+
+// Fixed test-only message. The production page path never calls this.
+// Encode the fixed HTML with a 4-byte big-endian length prefix and write it
+// synchronously. True only when all bytes were written.
+priv fn probe_message(h: u64) -> bool needs { ProfileFiles } {
+    let data = std.bytes.of_str("<title>Probe</title><style>p{color:red}</style><p>one<p>two")
+    if data.len() == 0 || data.len() > PROBE_LIMIT { return false }
+    let frame = Vec.filled<u8>(4 + data.len(), 0)
+    frame[0] = (data.len() / 16777216 % 256).to_u8()
+    frame[1] = (data.len() / 65536 % 256).to_u8()
+    frame[2] = (data.len() / 256 % 256).to_u8()
+    frame[3] = (data.len() % 256).to_u8()
+    for i in 0..data.len() { frame[4 + i] = data[i] }
+    let count: Vec<u32> = [0]
+    ProfileFiles.write(h, frame, frame.len().to_u32(), mut count, 0) != 0 && count[0].to_u64() == frame.len()
+}
+
+// Run the isolation smoke check and return 0 on success or error codes 30-39.
+// Create a unique AppContainer profile for this run and delete it afterwards.
+// Create a pipe with only the read end inheritable, a process attribute list
+// with the container capability (no capabilities) and handle list (read end
+// only), and a job object with kill-on-close, one process and a 128 MiB commit
+// limit. Build the environment from Windows directory variables, start the
+// suspended child with inherited handles, assign it to the job, verify it is in
+// the AppContainer and resume it. Write the probe message, close the write end,
+// wait up to 3 seconds and check exit code 0.
+priv fn check_isolation() -> u8 needs { Isolation, Disk, ProfileFiles, std.sys.Stdio, std.sys.Env } {
+    let app = Vec.filled<u16>(32768, 0)
+    let n = Isolation.filename(0, mut app, 32768)
+    if n == 0 || n >= 32768 { return 30 }
+    let sid: Vec<u64> = [0]
+    let name = "BloodZen.Parser.${std.perf.now_ns()}"
+    let label = std.sys.utf8_to_utf16_nul("BloodZen parser check")
+    if Isolation.create(std.sys.utf8_to_utf16_nul(name), label, label, 0, 0, mut sid) != 0 { return 31 }
+    defer remove_container(name)
+    defer free_identity(sid[0])
+    // Create both pipe ends non-inheritable, then allow inheritance on the
+    // read end only. The handle list later restricts the child to that handle.
+    // SECURITY_ATTRIBUTES on x64: length 24, null descriptor, inherit false.
+    let attrs: Vec<u64> = [24, 0, 0]
+    let read_pipe: Vec<u64> = [0]
+    let write_pipe: Vec<u64> = [0]
+    defer { if read_pipe[0] != 0 { release_file(read_pipe[0]) } }
+    defer { if write_pipe[0] != 0 { release_file(write_pipe[0]) } }
+    if Isolation.pipe(mut read_pipe, mut write_pipe, attrs, 0) == 0 || read_pipe[0] == 0 || write_pipe[0] == 0 ||
+        Isolation.inherit(read_pipe[0], 1, 1) == 0 || Isolation.inherit(write_pipe[0], 1, 0) == 0 { return 32 }
+    let size: Vec<u64> = [0]
+    let _query = Isolation.init(0, 2, 0, mut size)
+    if size[0] == 0 || size[0] > 65536 { return 32 }
+    let list = Isolation.alloc(0x40, size[0])
+    if list == 0 { return 32 }
+    defer free_list(list)
+    if Isolation.init(list, 2, 0, mut size) == 0 { return 32 }
+    defer Isolation.delete_list(list)
+    // SECURITY_CAPABILITIES on x64. No capability SIDs.
+    let caps: Vec<u64> = [sid[0], 0, 0]
+    defer keep_capabilities(caps)
+    if Isolation.update(list, 0, 0x20009, caps, 24, 0, 0) == 0 { return 33 }
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST: the pipe read end is the only handle
+    // the child can inherit. Both attribute buffers must stay alive until
+    // CreateProcess returns; the attribute list holds pointers to them.
+    let handles: Vec<u64> = [read_pipe[0]]
+    defer keep_capabilities(handles)
+    if Isolation.update(list, 0, 0x20002, handles, 8, 0, 0) == 0 { return 33 }
+    // Job object: kill child when the job closes, one active process, 128 MiB
+    // private commit limit.
+    let job = Isolation.job(0, 0)
+    if job == 0 { return 34 }
+    defer release_file(job)
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on x64. Kill on close, a single
+    // active process and a 128 MiB private commit limit.
+    let limits = Vec.filled<u64>(18, 0)
+    limits[2] = 0x2108
+    limits[5] = 1
+    limits[14] = 134217728
+    if Isolation.limits(job, 9, limits, 144) == 0 { return 34 }
+    let startup = Vec.filled<u64>(14, 0)
+    startup[0] = 112
+    // STARTF_USESTDHANDLES (0x100) in dwFlags. The child reads its input from
+    // the inherited pipe. Output and error share the only inherited handle so
+    // CreateProcess never receives a null standard handle.
+    startup[7] = 1099511627776
+    startup[10] = read_pipe[0]
+    startup[11] = read_pipe[0]
+    startup[12] = read_pipe[0]
+    startup[13] = list
+    let child = Vec.filled<u64>(3, 0)
+    let command = std.sys.utf8_to_utf16_nul("BloodZen --parser-probe")
+    // Only Windows directory variables needed during AppContainer startup.
+    let env: Vec<u16> = []
+    for key in ["APPDATA", "LOCALAPPDATA", "SystemDrive", "SystemRoot", "TEMP", "TMP", "USERPROFILE", "windir"] {
+        let value = std.sys.Env.var(key) ?? ""
+        if value.is_empty() || value.len() > 1024 { return 35 }
+        for unit in std.sys.utf8_to_utf16_nul("$key=$value") { env.push(unit) }
+    }
+    env.push(0)
+    // Extended startup, suspended, Unicode environment, no console. The
+    // child inherits only the handle list: the pipe read end.
+    if Isolation.launch(app, mut command, 0, 0, 1, 0x8080404, env, 0, startup, mut child) == 0 {
+        let error = ProfileFiles.error()
+        std.sys.Stdio.eprintln("Container launch failed ($error)")
+        return 35
+    }
+    defer release_file(child[0])
+    defer release_file(child[1])
+    release_file(read_pipe[0])
+    read_pipe[0] = 0
+    if Isolation.assign(job, child[0]) == 0 || !in_container(child[0]) || Isolation.resume(child[1]) != 1 {
+        let _stopped = Isolation.stop(child[0], 36)
+        let _joined = Isolation.wait(child[0], 1000)
+        return 36
+    }
+    let sent = probe_message(write_pipe[0])
+    release_file(write_pipe[0])
+    write_pipe[0] = 0
+    if !sent {
+        let _stopped = Isolation.stop(child[0], 39)
+        let _joined = Isolation.wait(child[0], 1000)
+        return 39
+    }
+    if Isolation.wait(child[0], 3000) != 0 {
+        let _stopped = Isolation.stop(child[0], 37)
+        let _joined = Isolation.wait(child[0], 1000)
+        return 37
+    }
+    let code: Vec<u32> = [0]
+    if Isolation.code(child[0], mut code) == 0 || code[0] != 0 {
+        std.sys.Stdio.eprintln("Parser child exit ${code[0]}")
+        return 38
+    }
+    0
+}

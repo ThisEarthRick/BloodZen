@@ -1,0 +1,266 @@
+namespace bloodzen
+
+// Runtime data for the JavaScript interpreter: values, environments and
+// objects, listeners, jobs and the VM state. Every environment or object lives
+// in a flat `heap` list and is addressed by an ID, so a closure can keep its
+// scope without ownership cycles. All sizes are bounded.
+
+// A JavaScript value: local URL and Request handles, primitives, functions
+// (syntax node and scope IDs), objects, DOM elements, host built-ins, promises,
+// response text and canvas handles.
+priv enum JsValue {
+    Url { file: str }, Request { file: str },
+    Undefined, Null, Boolean { value: bool }, Number { value: f64 }, Text { value: str },
+    Function { body: u64, scope: u64 }, Object { id: u64 }, Element { id: u64 },
+    Host { name: str }, Promise { id: u64 }, Response { text: str }, Canvas { id: u64 }
+}
+
+// One name/value pair in an environment or object. `fixed` marks const-like
+// bindings that cannot be assigned again.
+priv struct JsBinding {
+    name: str
+    value: JsValue
+    fixed: bool = false
+}
+
+// Lexical environments and ordinary objects both use bounded property lists.
+// IDs avoid recursive ownership graphs when a closure retains its environment.
+// `parent` is the prototype (for objects) or outer scope (for environments);
+// 0 means the global scope or no prototype.
+priv struct JsObject {
+    parent: u64 = 0
+    slots: Vec<JsBinding> = []
+}
+
+// An event listener: target DOM node, event name, callback function and
+// capture flag (capture listeners run on the way down, others on the way up).
+priv struct JsListener {
+    node: u64
+    event: str
+    callback: JsValue
+    capture: bool
+}
+
+// A queued job: callback, optional timer due time in ns, promise source to read
+// an argument from and promise destination to settle. `waiting` marks a
+// continuation whose source promise is not settled yet.
+priv struct JsTask {
+    callback: JsValue
+    waiting: bool = false
+    due: u64 = 0
+    source: u64 = 0
+    destination: u64 = 0
+}
+
+// Interpreter state for one page: object heap, event listeners, job queue,
+// promises, pending fetch requests, consumed steps, allocated bytes, deadline,
+// control flags (return, break, continue, throw, stop, prevent) and the event
+// object used during dispatch.
+priv struct JsState {
+    heap: Vec<JsObject> = [JsObject {}]
+    listeners: Vec<JsListener> = []
+    jobs: Vec<JsTask> = []
+    promises: Vec<Option<JsValue>> = [.None]
+    requests: Vec<str> = []
+    request_ids: Vec<u64> = []
+    steps: u64 = 0
+    bytes: u64 = 0
+    deadline: u64 = std.u64.MAX
+    returning: bool = false
+    breaking: bool = false
+    continuing: bool = false
+    thrown: bool = false
+    result: JsValue = .Undefined
+    stopped: bool = false
+    prevented: bool = false
+    event_object: u64 = 0
+}
+
+// Everything the browser keeps per page for scripts: compiled code, VM state,
+// pending fetch data, counters and the failure flag.
+priv struct Scripts {
+    data_id: u64 = 0
+    data_deadline: u64 = 0
+    completed: u64 = 0
+    remaining: u64 = 0
+    allowance: u64 = 0
+    response: Option<str> = .None
+    code: Vec<JsExpr> = []
+    state: JsState = JsState {}
+    failed: bool = false
+}
+
+// Add `amount` bytes to the script memory budget (512 KiB) and fail when the
+// budget is exceeded.
+priv fn js_charge(mut vm: JsState, amount: u64) fails { ScriptError } {
+    vm.bytes += amount
+    if vm.bytes > 524288 { fail ScriptError {} }
+}
+
+// Create a heap object with the given parent or prototype and return its ID.
+// Limit 1024 objects.
+priv fn js_object(mut vm: JsState, parent: u64) -> u64 fails { ScriptError } {
+    if vm.heap.len() >= 1024 || parent >= vm.heap.len() { fail ScriptError {} }
+    let id = vm.heap.len()
+    vm.heap.push(JsObject { parent })
+    id
+}
+
+// Estimated byte size of values that hold strings, used for memory accounting.
+priv fn js_size(v: JsValue) -> u64 {
+    if v is .Url { file } { return file.len() }
+    if v is .Request { file } { return file.len() }
+    if v is .Text { value } { return value.len() }
+    if v is .Response { text } { return text.len() }
+    0
+}
+
+// Add a new binding to an environment or object. Reject duplicate names, limit
+// 128 slots and charge memory for the slot and its value.
+priv fn js_define(mut vm: JsState, scope: u64, name: str, value: JsValue, fixed: bool) fails { ScriptError } {
+    if vm.heap[scope].slots.len() >= 128 { fail ScriptError {} }
+    for slot in vm.heap[scope].slots {
+        if slot.name == name { fail ScriptError {} }
+    }
+    js_charge(mut vm, 96 + name.len() + js_size(value))?
+    vm.heap[scope].slots.push(JsBinding { name: name.clone(), value: value.clone(), fixed })
+}
+
+// Find the environment or object that defines `name`, walking up at most 32
+// parents. Return None when the name is unknown; fail when the chain is too
+// long (which also catches a broken cycle).
+priv fn js_owner(vm: JsState, scope: u64, name: str) -> Option<u64> fails { ScriptError } {
+    let id = scope
+    for _i in 0..32 {
+        for slot in vm.heap[id].slots {
+            if slot.name == name { return .Some(id) }
+        }
+        if id == 0 || vm.heap[id].parent == 0 { return .None }
+        id = vm.heap[id].parent
+    }
+    fail ScriptError {}
+}
+
+// Read a variable or property. Return undefined when the name does not exist.
+priv fn js_get(vm: JsState, scope: u64, name: str) -> JsValue fails { ScriptError } {
+    if js_owner(vm, scope, name)? is .Some(id) {
+        for slot in vm.heap[id].slots {
+            if slot.name == name { return slot.value.clone() }
+        }
+    }
+    .Undefined
+}
+
+// Assign to an existing binding (fail if it is fixed) or define a new one.
+// Update the memory charge when a string value is replaced.
+priv fn js_put(mut vm: JsState, id: u64, name: str, value: JsValue) fails { ScriptError } {
+    for i in 0..vm.heap[id].slots.len() {
+        if vm.heap[id].slots[i].name == name {
+            if vm.heap[id].slots[i].fixed { fail ScriptError {} }
+            let old = js_size(vm.heap[id].slots[i].value)
+            vm.bytes -= old
+            js_charge(mut vm, js_size(value))?
+            vm.heap[id].slots[i].value = value.clone()
+            return
+        }
+    }
+    js_define(mut vm, id, name, value, false)?
+}
+
+// Convert a value to text for JS coercion. URL and Request become fixture
+// file URLs, numbers print as integers when exact within 2^53, and booleans,
+// null and undefined use JavaScript names. Other types fail.
+priv fn js_text(v: JsValue) -> str fails { ScriptError } {
+    match v {
+        .Url { file } => "bloodzen://fixture/$file",
+        .Text { value } => value.clone(),
+        .Number { value } => {
+            if value >= -9007199254740991.0 && value <= 9007199254740991.0 && value.to_i64().to_f64() == value { return "${value.to_i64()}" }
+            "$value"
+        },
+        .Boolean { value } => if value { "true" } else { "false" },
+        .Null => "null",
+        .Undefined => "undefined",
+        _ => { fail ScriptError {} },
+    }
+}
+
+// Convert a value to a number: booleans, null, numeric text (blank means 0)
+// or numbers. Other types and unparseable text fail.
+priv fn js_number(v: JsValue) -> f64 fails { ScriptError } {
+    match v {
+        .Number { value } => value,
+        .Boolean { value } => if value { 1.0 } else { 0.0 },
+        .Null => 0.0,
+        .Text { value } => {
+            let s = value.trim()
+            if s.is_empty() { return 0.0 }
+            std.num.parse_f64(s) ?? { fail ScriptError {} }
+        },
+        _ => { fail ScriptError {} },
+    }
+}
+
+// JavaScript truthiness: null, undefined, false, zero, NaN and empty strings
+// are false; everything else is true (including objects, functions and arrays).
+priv fn js_truth(v: JsValue) -> bool {
+    match v {
+        .Null => false,
+        .Undefined => false,
+        .Boolean { value } => value,
+        .Number { value } => value != 0.0 && value == value,
+        .Text { value } => !value.is_empty(),
+        _ => true,
+    }
+}
+
+// Strict equality (===): primitives compare by type and value; elements,
+// objects, promises and functions compare by identity. No type coercion.
+priv fn js_equal(a: JsValue, b: JsValue) -> bool {
+    match a {
+        .Undefined => b is .Undefined,
+        .Null => b is .Null,
+        .Number { value } => { if b is .Number { value: n } { return value == n } 
+            false },
+        .Boolean { value } => { if b is .Boolean { value: n } { return value == n } 
+            false },
+        .Text { value } => { if b is .Text { value: n } { return value == n } 
+            false },
+        .Element { id } => { if b is .Element { id: n } { return id == n } 
+            false },
+        .Object { id } => { if b is .Object { id: n } { return id == n } 
+            false },
+        .Promise { id } => { if b is .Promise { id: n } { return id == n } 
+            false },
+        .Function { body, scope } => { if b is .Function { body: other, scope: env } { return body == other && scope == env } 
+            false },
+        _ => false,
+    }
+}
+
+// Evaluate a binary operator: strict equality, text concatenation when either
+// side is text (limit 8192 bytes), otherwise numeric arithmetic and comparison.
+// Division and modulo by zero fail; modulo accepts only safe integers.
+priv fn js_binary(op: str, a: JsValue, b: JsValue) -> JsValue fails { ScriptError } {
+    if op == "===" || op == "!==" { return .Boolean { value: js_equal(a, b) == (op == "===") } }
+    if op == "+" && ((a is .Text { .. }) || (b is .Text { .. })) {
+        let s = js_text(a)?
+        s.push(js_text(b)?)
+        if s.len() > 8192 { fail ScriptError {} }
+        return .Text { value: move s }
+    }
+    let x = js_number(a)?
+    let y = js_number(b)?
+    if op == "+" { return .Number { value: x + y } }
+    if op == "-" { return .Number { value: x - y } }
+    if op == "*" { return .Number { value: x * y } }
+    if op == "/" && y != 0.0 { return .Number { value: x / y } }
+    if op == "%" && y != 0.0 && x >= -9007199254740991.0 && x <= 9007199254740991.0 && y >= -9007199254740991.0 && y <= 9007199254740991.0 {
+        return .Number { value: x - (x / y).to_i64().to_f64() * y }
+    }
+    if op == "<" { return .Boolean { value: x < y } }
+    if op == ">" { return .Boolean { value: x > y } }
+    if op == "<=" { return .Boolean { value: x <= y } }
+    if op == ">=" { return .Boolean { value: x >= y } }
+    fail ScriptError {}
+}

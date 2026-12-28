@@ -1,0 +1,156 @@
+namespace bloodzen
+
+// Single-line text field editing model. Caret positions are byte offsets in
+// the UTF-8 value and always sit on scalar boundaries. Values are capped at
+// FIELD_BYTES (256) and control characters are refused. Functions return
+// whether the value changed; callers roll back if scripts or layout fail.
+
+// Editing and caret keys handled by a focused text field.
+@derive(Copy, Eq)
+priv enum FieldKey { Backspace, Delete, Left, Right, Home, End }
+
+// Move a caret offset back one UTF-8 scalar. Continuation bytes match
+// `byte & 192 == 128`, so the loop walks back to the leading byte.
+priv fn prev_boundary(s: str, pos: u64) -> u64 {
+    let i = std.num.min(pos, s.len())
+    if i == 0 { return 0 }
+    i -= 1
+    while i > 0 && (s.byte(i) & 192) == 128 { i -= 1 }
+    i
+}
+
+// Move a caret offset forward one UTF-8 scalar. A caret at or past the end
+// returns the value length.
+priv fn next_boundary(s: str, pos: u64) -> u64 {
+    let i = std.num.min(pos, s.len())
+    if i >= s.len() { return s.len() }
+    i += 1
+    while i < s.len() && (s.byte(i) & 192) == 128 { i += 1 }
+    i
+}
+
+// True when focus is on an enabled text input in the current document.
+priv fn field_ready(s: Session) -> bool {
+    let id = s.focused
+    id < s.doc.nodes.len() && s.doc.nodes[id].text_input && !s.doc.nodes[id].disabled
+}
+
+// Clamp the caret to the value and snap it to a UTF-8 scalar boundary.
+priv fn field_caret(value: str, caret: u64) -> u64 {
+    value.floor_char_boundary(std.num.min(caret, value.len()))
+}
+
+// Insert printable text at the caret if the value stays within FIELD_BYTES.
+// Return true when the value changed.
+priv fn edit_insert(mut s: Session, ch: str) -> bool {
+    let id = s.focused
+    let value = s.doc.nodes[id].value.clone()
+    let caret = field_caret(value, s.caret)
+    if ch.is_empty() || value.len() + ch.len() > FIELD_BYTES { return false }
+    for c in ch.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    let next = value[0..caret].clone()
+    next.push(ch)
+    next.push(value[caret..].clone())
+    s.doc.nodes[id].value = move next
+    s.caret = caret + ch.len()
+    true
+}
+
+// Apply Backspace, Delete, Left, Right, Home or End. Backspace and Delete
+// remove one whole UTF-8 scalar and return true. Caret-only moves return false.
+priv fn edit_key(mut s: Session, key: FieldKey) -> bool {
+    let id = s.focused
+    let value = s.doc.nodes[id].value.clone()
+    let caret = field_caret(value, s.caret)
+    if key == .Backspace {
+        let at = prev_boundary(value, caret)
+        if at == caret { return false }
+        let next = value[0..at].clone()
+        next.push(value[caret..].clone())
+        s.doc.nodes[id].value = move next
+        s.caret = at
+        return true
+    }
+    if key == .Delete {
+        let at = next_boundary(value, caret)
+        if at == caret { return false }
+        let next = value[0..caret].clone()
+        next.push(value[at..].clone())
+        s.doc.nodes[id].value = move next
+        s.caret = caret
+        return true
+    }
+    if key == .Left { s.caret = prev_boundary(value, caret) }
+    else if key == .Right { s.caret = next_boundary(value, caret) }
+    else if key == .Home { s.caret = 0 }
+    else { s.caret = value.len() }
+    false
+}
+
+// Dispatch a DOM event (input or change) to trusted scripts. With no active
+// script there is nothing to do. A script failure becomes EngineLimit so the
+// caller can roll back.
+priv fn field_emit(mut s: Session, id: u64, event: str, deadline: u64) fails { EngineLimit } {
+    if s.scripts.code.is_empty() || s.scripts.failed { return }
+    let _fired = script_event(mut s.scripts, mut s.doc, id, event, deadline) catch {
+        ScriptError { .. } => { fail EngineLimit {} }
+    }
+}
+
+// Insert one text character at the caret and fire input. A failed handler or
+// reflow restores the previous document, caret and pending-change flag; a
+// script failure is also recorded so broken scripts stop running.
+priv fn text_char(mut s: Session, ch: str, v: Viewport, used: u64, deadline: u64) -> bool needs { TextMetrics } fails { EngineLimit } {
+    if !field_ready(s) { return false }
+    let previous = s.doc.clone()
+    let old_caret = s.caret
+    let old_pending = s.change_pending
+    if !edit_insert(mut s, ch) { return false }
+    errdefer s.doc = move previous
+    errdefer s.caret = old_caret
+    errdefer s.change_pending = old_pending
+    errdefer s.scripts.failed = !s.scripts.code.is_empty() || s.scripts.failed
+    s.change_pending = true
+    field_emit(mut s, s.focused, "input", deadline)?
+    rebuild_frame(mut s, v, used, deadline, true)?
+    true
+}
+
+// Apply Backspace, Delete, Left, Right, Home or End to the focused text field.
+// Caret-only moves keep the frame. Value changes fire input and rebuild layout,
+// and roll back fully when a handler or reflow fails.
+priv fn text_key(mut s: Session, key: FieldKey, v: Viewport, used: u64, deadline: u64) -> bool needs { TextMetrics } fails { EngineLimit } {
+    if !field_ready(s) { return false }
+    let old_caret = s.caret
+    let previous = s.doc.clone()
+    let old_pending = s.change_pending
+    let changed = edit_key(mut s, key)
+    if !changed && s.caret == old_caret { return false }
+    if !changed { return true }
+    errdefer s.doc = move previous
+    errdefer s.caret = old_caret
+    errdefer s.change_pending = old_pending
+    errdefer s.scripts.failed = !s.scripts.code.is_empty() || s.scripts.failed
+    s.change_pending = true
+    field_emit(mut s, s.focused, "input", deadline)?
+    rebuild_frame(mut s, v, used, deadline, true)?
+    true
+}
+
+// Fire change once for edited text, on Enter or when focus leaves the field.
+// Clear the pending flag before scripts run; a failure restores the flag and
+// the previous document. Rebuild layout because handlers may change the DOM.
+priv fn commit_field(mut s: Session, v: Viewport, used: u64, deadline: u64) -> bool needs { TextMetrics } fails { EngineLimit } {
+    let id = s.focused
+    if id >= s.doc.nodes.len() || !s.doc.nodes[id].text_input || !s.change_pending { return false }
+    let previous = s.doc.clone()
+    errdefer s.doc = move previous
+    errdefer s.change_pending = true
+    errdefer s.scripts.failed = !s.scripts.code.is_empty() || s.scripts.failed
+    s.change_pending = false
+    field_emit(mut s, id, "change", deadline)?
+    rebuild_frame(mut s, v, used, deadline, true)?
+    true
+}

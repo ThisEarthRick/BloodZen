@@ -15,7 +15,7 @@ BloodEngine renders controlled HTML using a Blood tokenizer, node tree, computed
 - Workers notify the controller when loading ends, then prepare HTML and CSS. A two-second preparation budget is separate from the five-second loader deadline. The UI measures and paints for the current viewport before a successful commit.
 - Tabs retain the current tree and frame. Source view retains only the Phase 2 preview. At commit the controller counts the proposed session alongside existing sessions and rejects excess work. Transient worker and graphics allocations have separate limits.
 - Windows owns synchronous repaint through a static bitmap control. No custom paint callback accesses mutable browser state. Measurement and painting use the same font parameters.
-- The [test suite](../src/engine_tests.blood) exercises input, style, geometry, lifecycle and link permissions with deterministic measurements. Chrome, Firefox and system WebViews are not dependencies.
+- The [test suite](../src/engine/engine_tests.blood) exercises input, style, geometry, lifecycle and link permissions with deterministic measurements. Chrome, Firefox and system WebViews are not dependencies.
 
 ## 1. Objective
 
@@ -229,6 +229,8 @@ tests/
 docs/
   research/                # Backend verification, supported standards subset
 ```
+
+These paths were the Phase 3 plan. The current tree is in [SPECIFICATIONS section 8](../SPECIFICATIONS.md#8-repository-organization).
 
 Use real files only as implementation requires them. Keep the engine modular within the verified package conventions; consider a separate BloodEngine package once the boundary is stable rather than relying on untested namespace/package restructuring. No placeholder-only modules, no copied browser source, and no embedded existing web engine.
 

@@ -1,0 +1,179 @@
+namespace bloodzen
+
+// Tests for single-line text field layout, editing, script events and the
+// notebook fixture.
+
+// Text inputs parse as single-line fields, render with a focus caret, take
+// keyboard focus and reset to their HTML value.
+test "text inputs parse, render, take focus and restore on reset" {
+    provide { FixedMetrics } {
+        let doc = tree("<form><label for=n>Name</label><input id=n value='Ada'><input type=password><input disabled value=no><button type=reset>Reset</button></form>")?
+        let name = element_id(doc, "n")?
+        assert doc.nodes[name].text_input && doc.nodes[name].control == name && doc.nodes[name].value == "Ada"
+        let plain = tree("<p><input value='Hi'><input type=checkbox><input type=password></p>")?
+        assert plain.nodes[4].text_input && plain.nodes[4].value == "Hi" && !plain.nodes[4].checkbox
+        assert plain.nodes[5].checkbox && !plain.nodes[5].text_input && !plain.nodes[6].text_input
+        // Initial values flatten line breaks and stop at a UTF-8 boundary within 256 bytes.
+        let flat = initial_field_value([Attribute { name: "value", value: "a\tb\nc" }])
+        assert flat == "a b c"
+        let wide = ""
+        for _i in 0..130 { wide.push("é") }
+        let cut = initial_field_value([Attribute { name: "value", value: move wide }])
+        assert cut.len() == 256
+        let s = style_document(move doc) { false }?
+        let v = Viewport { width: 320, height: 200, logical_w: 320, logical_h: 200, dpi: 96 }
+        fit(mut s, v, 0, std.u64.MAX)?
+        let box_x: i32 = -1
+        let box_y: i32 = -1
+        let box_w: i32 = 0
+        let box_h: i32 = 0
+        let text_ok = false
+        for item in s.frame.items {
+            if item.node == name && item.background == 0xffffff && item.text.is_empty() {
+                box_x = item.x
+                box_y = item.y
+                box_w = item.width
+                box_h = item.height
+            }
+            if item.node == name && item.text == "Ada" { text_ok = true }
+        }
+        assert box_w == 180 && box_h == 26 && text_ok
+        assert hit(s.frame, 0, box_x + 2, box_y + 2, 200) == name
+        assert hit(s.frame, 0, box_x + box_w + 4, box_y + 2, 200) == 0
+        let disabled: u64 = 0
+        for k in 0..s.doc.nodes.len() {
+            if s.doc.nodes[k].tag == "input" && s.doc.nodes[k].disabled { disabled = k }
+        }
+        assert disabled != 0 && s.doc.nodes[disabled].control == disabled && s.doc.nodes[disabled].value == "no"
+        for item in s.frame.items {
+            if item.node == disabled { assert item.target == 0 }
+        }
+        assert move_focus(mut s, false, 200) && s.focused == name && s.caret == 3 && !s.change_pending
+        assert move_focus(mut s, false, 200) && s.doc.nodes[s.focused].tag == "button"
+        assert !move_focus(mut s, false, 200) && s.focused == 0
+        s.focused = disabled
+        assert !text_char(mut s, "x", v, 0, std.u64.MAX)?
+        let form = s.doc.nodes[name].form
+        assert form != 0
+        s.doc.nodes[name].value = "Changed"
+        reset_form(mut s.doc, form)
+        assert s.doc.nodes[name].value == "Ada"
+    }
+}
+
+// Editing follows UTF-8 scalar boundaries, supports Home/End and
+// Backspace/Delete, and enforces the 256-byte limit.
+test "text input editing honors caret boundaries and byte limits" {
+    provide { FixedMetrics } {
+        let doc = tree("<input type=text value='ab'>")?
+        let s = style_document(move doc) { false }?
+        let v = Viewport { width: 320, height: 120, logical_w: 320, logical_h: 120, dpi: 96 }
+        fit(mut s, v, 0, std.u64.MAX)?
+        assert move_focus(mut s, false, 120) && s.caret == 2
+        let id = s.focused
+        assert text_key(mut s, .Left, v, 0, std.u64.MAX)? && s.caret == 1
+        assert text_key(mut s, .Left, v, 0, std.u64.MAX)? && s.caret == 0
+        assert !text_key(mut s, .Left, v, 0, std.u64.MAX)?
+        assert text_char(mut s, "é", v, 0, std.u64.MAX)? && s.doc.nodes[id].value == "éab" && s.caret == 2
+        assert text_key(mut s, .Right, v, 0, std.u64.MAX)? && s.caret == 3
+        assert text_char(mut s, "X", v, 0, std.u64.MAX)? && s.doc.nodes[id].value == "éaXb" && s.caret == 4
+        assert text_key(mut s, .Backspace, v, 0, std.u64.MAX)? && s.doc.nodes[id].value == "éab" && s.caret == 3
+        assert text_key(mut s, .Home, v, 0, std.u64.MAX)? && s.caret == 0
+        assert text_key(mut s, .Delete, v, 0, std.u64.MAX)? && s.doc.nodes[id].value == "ab" && s.caret == 0
+        assert text_key(mut s, .End, v, 0, std.u64.MAX)? && s.caret == 2
+        assert text_char(mut s, "😀", v, 0, std.u64.MAX)? && s.doc.nodes[id].value == "ab😀" && s.caret == 6
+        assert text_key(mut s, .Backspace, v, 0, std.u64.MAX)? && s.doc.nodes[id].value == "ab" && s.caret == 2
+        let _control = "x"
+        assert !text_char(mut s, std.text.from_scalar(10), v, 0, std.u64.MAX)?
+        let full = ""
+        for _i in 0..256 { full.push("a") }
+        s.doc.nodes[id].value = move full
+        s.caret = 256
+        assert !text_char(mut s, "b", v, 0, std.u64.MAX)? && s.doc.nodes[id].value.len() == 256
+        let almost = ""
+        for _i in 0..255 { almost.push("a") }
+        s.doc.nodes[id].value = move almost
+        s.caret = 255
+        assert !text_char(mut s, "é", v, 0, std.u64.MAX)? && s.doc.nodes[id].value.len() == 255
+        assert text_char(mut s, "c", v, 0, std.u64.MAX)? && s.doc.nodes[id].value.len() == 256
+        let shown = false
+        for item in s.frame.items {
+            if item.node == id && item.text == s.doc.nodes[id].value { shown = true }
+        }
+        assert shown
+    }
+}
+
+// Edits fire input; Enter and leaving the field fire change once. Scripts read
+// and write .value, and a failed handler rolls the change back.
+test "text input events, JS value binding and handler failure rollback" {
+    provide { FixedMetrics } {
+        let doc = tree("<input id=f type=text value=''><p>start</p>")?
+        let f = element_id(doc, "f")?
+        let source = "const f=document.getElementById('f'); const p=document.querySelector('p'); f.addEventListener('click', () => { if (f.value === '') { f.value = 'sea'; } }); f.addEventListener('input', () => { p.textContent = 'typed ' + f.value; }); f.addEventListener('change', () => { p.textContent = 'changed ' + f.value; });"
+        let js = js_start(mut doc, source, std.u64.MAX)?
+        let s = style_document(move doc) { false }?
+        s.scripts = move js
+        let v = Viewport { width: 320, height: 120, logical_w: 320, logical_h: 120, dpi: 96 }
+        fit(mut s, v, 0, std.u64.MAX)?
+        assert move_focus(mut s, false, 120) && s.focused == f && s.caret == 0
+        let _click = run_action(mut s, f, v, 0, std.u64.MAX)?
+        assert s.doc.nodes[f].value == "sea"
+        assert text_key(mut s, .End, v, 0, std.u64.MAX)? && s.caret == 3
+        assert text_char(mut s, "!", v, 0, std.u64.MAX)? && s.doc.nodes[f].value == "sea!"
+        assert content(s.doc, 4) == "typed sea!" && s.change_pending
+        assert commit_field(mut s, v, 0, std.u64.MAX)? && content(s.doc, 4) == "changed sea!" && !s.change_pending
+        assert !commit_field(mut s, v, 0, std.u64.MAX)?
+        let bad = tree("<input id=g type=text value='ok'><p>x</p>")?
+        let g = element_id(bad, "g")?
+        let js_bad = js_start(mut bad, "const g=document.getElementById('g'); g.addEventListener('input', () => { g.value = 'bad'; while(true){} });", std.u64.MAX)?
+        let s2 = style_document(move bad) { false }?
+        s2.scripts = move js_bad
+        fit(mut s2, v, 0, std.u64.MAX)?
+        assert move_focus(mut s2, false, 120) && s2.focused == g && s2.caret == 2
+        assert (try text_char(mut s2, "z", v, 0, std.u64.MAX)).is_err()
+        assert s2.doc.nodes[g].value == "ok" && s2.caret == 2 && !s2.change_pending && s2.scripts.failed
+    }
+}
+
+// The notebook fixture updates two fields from a script, and the Reset button
+// restores the defaults.
+test "notebook fixture runs scripted field updates and reset" {
+    provide { std.sys.Host, FixedMetrics } {
+        let doc = tree(std.sys.Fs.read_text("tests/fixtures/notebook.html")?)?
+        let title = element_id(doc, "title")?
+        let place = element_id(doc, "place")?
+        let summary = element_id(doc, "summary")?
+        let form = element_id(doc, "note")?
+        let script = ""
+        let button: u64 = 0
+        for k in 0..doc.nodes.len() {
+            if doc.nodes[k].tag == "script" {
+                for child in doc.nodes[k].children {
+                    script.push(doc.nodes[child].text)
+                    script.push("\n;")
+                }
+            }
+            if doc.nodes[k].tag == "button" { button = k }
+        }
+        assert !script.is_empty() && button != 0
+        let js = js_start(mut doc, script, std.u64.MAX)?
+        let s = style_document(move doc) { false }?
+        s.scripts = move js
+        let v = Viewport { width: 480, height: 360, logical_w: 480, logical_h: 360, dpi: 96 }
+        fit(mut s, v, 0, std.u64.MAX)?
+        assert content(s.doc, summary) == "Title: Field notes / Place:  (1)"
+        assert move_focus(mut s, false, 360) && s.focused == title && s.caret == 11
+        assert text_char(mut s, "!", v, 0, std.u64.MAX)? && s.doc.nodes[title].value == "Field notes!"
+        assert content(s.doc, summary) == "Title: Field notes! / Place:  (2)"
+        assert commit_field(mut s, v, 0, std.u64.MAX)?
+        assert content(s.doc, summary) == "Committed 'Field notes!' as title"
+        assert toggle_control(mut s, place, v, 0, std.u64.MAX)? == ()
+        let _reset = run_action(mut s, button, v, 0, std.u64.MAX)?
+        assert s.doc.nodes[title].value == "Field notes" && s.doc.nodes[place].value == ""
+        assert timer_due(s.scripts, std.u64.MAX)
+        let _timer = run_action(mut s, 0, v, 0, std.u64.MAX)?
+        assert content(s.doc, summary) == "Title: Field notes / Place:  (1)"
+        assert s.doc.nodes[form].tag == "form"
+    }
+}

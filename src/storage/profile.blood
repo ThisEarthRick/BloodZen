@@ -1,0 +1,251 @@
+namespace bloodzen
+
+// Persistent profile model and text format. The plain-text file keeps
+// bookmarks, recent visits, preferences, sidebar state and optionally saved
+// workspaces, folders and tabs. Encoding and decoding are pure functions here;
+// Windows file access is provided by platform/windows/windows_profile.blood.
+// Only committed URLs and state are saved: no page bytes, form values, pending
+// requests, permissions or executable settings.
+
+// The lower sidebar panels that share the list control. Kept with the model
+// so switching panels does not need a separate UI state variable.
+@derive(Copy, Eq)
+priv enum Panel { Tabs, Bookmarks, History, Settings }
+
+// Persistent library and preferences: bookmarks (max 128), recent visits
+// (max 256, newest last), recording and session-restore switches, and the
+// preferred sidebar width and pinned state. A zero width means the responsive
+// default. Saved selection data never contains engine or OS handles.
+priv struct Library {
+    bookmarks: Vec<str> = []
+    visits: Vec<str> = []
+    restore: bool = true
+    remember: bool = true
+    // Zero keeps the responsive default until the first manual resize.
+    sidebar_width: i32 = 0
+    sidebar_pinned: bool = true
+}
+
+// Index of a URL in a list, or the list length when it is absent.
+priv fn url_index(list: Vec<str>, url: str) -> u64 {
+    for i in 0..list.len() {
+        if list[i] == url { return i }
+    }
+    list.len()
+}
+
+// Add a URL to recent history unless recording is off or the URL is the blank
+// page. A repeated URL moves to the newest position. At 256 entries the
+// oldest visit is dropped.
+priv fn record_visit(mut library: Library, url: str) {
+    if !library.remember || url == "bloodzen://blank" { return }
+    let index = url_index(library.visits, url)
+    if index < library.visits.len() { let _old = library.visits.try_remove(index) }
+    if library.visits.len() >= 256 { let _first = library.visits.try_remove(0) }
+    library.visits.push(url.clone())
+}
+
+// Add or remove a bookmark and return a notice for the status line.
+// The bookmark list holds at most 128 URLs.
+priv fn toggle_bookmark(mut library: Library, url: str) -> str {
+    let index = url_index(library.bookmarks, url)
+    if index < library.bookmarks.len() {
+        let _old = library.bookmarks.try_remove(index)
+        return "Bookmark removed."
+    }
+    if library.bookmarks.len() >= 128 { return "Bookmark limit reached (128)." }
+    library.bookmarks.push(url.clone())
+    "Bookmark added."
+}
+
+// Serialize the profile as version 4 text. Header fields are format version,
+// restore on/off, record-history on/off, active workspace ID, sidebar width
+// (0 = default) and sidebar pinned on/off. Rows are tab-separated types:
+// B bookmark, H visit, R saved fixture root (only with restore), W workspace,
+// F folder and P pinned, M folder-member or T regular tab rows. The file ends
+// with END. Save only the current committed URL of each tab: no page bytes,
+// drafts, pending requests, permissions, handles or executable settings.
+priv fn encode_profile(b: Browser) -> str {
+    let restore: u64 = if b.library.restore { 1 } else { 0 }
+    let remember: u64 = if b.library.remember { 1 } else { 0 }
+    let active = if b.library.restore { b.active } else { 0 }
+    let pinned: u64 = if b.library.sidebar_pinned { 1 } else { 0 }
+    let s = "BloodZen4\t$restore\t$remember\t$active\t${b.library.sidebar_width}\t$pinned\n"
+    for url in b.library.bookmarks { s.push("B\t$url\n") }
+    for url in b.library.visits { s.push("H\t$url\n") }
+    if b.library.restore {
+        s.push("R\t${b.policy.root}\n")
+        for space in b.spaces {
+            s.push("W\t${space.id}\t${space.selected}\t${space.name}\n")
+            for folder in space.folders {
+                let folded = if folder.collapsed { "1" } else { "0" }
+                s.push("F\t${folder.id}\t$folded\t${folder.name}\n")
+            }
+            for t in space.tabs {
+                let kind = if t.pinned { "P" } else if t.folder != 0 { "M\t${t.folder}" } else { "T" }
+                s.push("$kind\t${t.id}\t${t.session.scroll}\t${address(current(t))}\n")
+            }
+        }
+    }
+    s.push("END\n")
+    s
+}
+
+@derive(Copy)
+// Marker error: the profile is damaged or invalid and must be ignored as a whole.
+priv struct BadProfile {}
+
+// Parse one unsigned decimal field. Only canonical digits are accepted: no
+// sign, no spaces, no leading zeros except "0" itself, and at most `max`.
+priv fn field_number(s: str, max: u64) -> u64 fails { BadProfile } {
+    let n = std.num.parse_u64(s) ?? std.u64.MAX
+    if n > max || "$n" != s { fail BadProfile {} }
+    n
+}
+
+// Parse a saved ID that is nonzero and has not occurred earlier in the file.
+// Duplicate IDs reject the profile because rows could refer to each other.
+priv fn saved_id(s: str, mut ids: Vec<u64>) -> u64 fails { BadProfile } {
+    let n = field_number(s, MAX_SAVED_ID)?
+    if n == 0 || ids.contains(n) { fail BadProfile {} }
+    ids.push(n)
+    n
+}
+
+// Saved text fields must be 1-2048 bytes and contain no control characters;
+// tabs and newlines separate records and must not appear inside a field.
+priv fn safe_field(s: str) -> bool {
+    if s.is_empty() || s.len() > 2048 { return false }
+    for c in s.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+// Recreate one saved tab and check its URL against the current launch policy.
+// Built-in pages open at once. Fixture URLs resume only when the saved root
+// equals the current configured root; otherwise the tab stays on Blank with a
+// clear error. Other allowed URLs stay on Blank and resume on demand. The
+// stored root is only compared: it is never installed as a policy.
+priv fn saved_tab(p: Policy, same_root: bool, url: str, id: u64, scroll: i32) -> Tab {
+    let t = make_tab(id, .Blank)
+    match authorize(p, url) {
+        .Ok(.Internal) => begin(mut t, p, 1, url, .Some(0)),
+        .Ok(.Fixture { .. }) if !same_root => t.error = "Saved fixture folder changed. Page blocked.",
+        .Err(e) => t.error = explain(e),
+        .Ok(_) => {
+            t.history[0].page = Page.Source { url: url.clone() }
+            t.session.scroll = scroll
+            t.resume = true
+        },
+    }
+    t
+}
+
+// Start loading the selected tab once after restoration. Clear the resume flag
+// first, allocate a new request serial and reload so the current policy checks
+// the saved URL again before anything reaches the page.
+priv fn resume_selected(mut b: Browser) {
+    let i = space_index(b)
+    let j = tab_index(b.spaces[i])
+    if !b.spaces[i].tabs[j].resume { return }
+    b.spaces[i].tabs[j].resume = false
+    b.serial += 1
+    revisit(mut b.spaces[i].tabs[j], b.policy, b.serial, .Reload)
+}
+
+// Parse and validate profile text into a fresh Browser. Line count, column
+// count, field values, IDs, names, root, folder references, pin order and
+// selected IDs are all checked. Any error fails the whole decode, so a damaged
+// file cannot partly replace good state. Older formats (BloodZen1 to 3) load
+// with defaults and save back as version 4. When session restoration is off,
+// only the library and sidebar preferences survive and a fresh browser state
+// is returned. `next_id` is moved above the largest restored ID so new records
+// never collide with restored ones.
+priv fn decode_profile(s: str, p: Policy) -> Browser fails { BadProfile } {
+    if s.len() > MAX_BODY || !s.ends_with("\nEND\n") { fail BadProfile {} }
+    let lines: u64 = 0
+    let columns: u64 = 0
+    for c in s.chars() {
+        if c == 10 { lines += 1 }
+        if c == 9 { columns += 1 }
+        // Up to 256 folder records and one extra membership field per tab.
+        if lines > 726 || columns > 1532 { fail BadProfile {} }
+    }
+    let rows = s[0..s.len() - 5].clone().split("\n")
+    if rows.is_empty() { fail BadProfile {} }
+    let header = rows[0].split("\t")
+    let b = Browser { spaces: [], policy: p.clone() }
+    let folders = header[0] == "BloodZen4"
+    let pins = folders || header[0] == "BloodZen3"
+    if header.len() == 6 && (header[0] == "BloodZen2" || pins) {
+        let width = field_number(header[4], 440)?
+        if width != 0 && width < 204 { fail BadProfile {} }
+        b.library.sidebar_width = width.to_i32()
+        b.library.sidebar_pinned = field_number(header[5], 1)? == 1
+    } else if header.len() != 4 || header[0] != "BloodZen1" { fail BadProfile {} }
+    b.library.restore = field_number(header[1], 1)? == 1
+    b.library.remember = field_number(header[2], 1)? == 1
+    b.active = field_number(header[3], MAX_SAVED_ID)?
+    let ids: Vec<u64> = []
+    let root_seen = false
+    let same_root = false
+    let tabs: u64 = 0
+    for row in 1..rows.len() {
+        let f = rows[row].split("\t")
+        if f.len() == 2 && f[0] == "B" && !root_seen {
+            if !safe_field(f[1]) || b.library.bookmarks.len() >= 128 || b.library.bookmarks.contains(f[1]) { fail BadProfile {} }
+            b.library.bookmarks.push(f[1].clone())
+        } else if f.len() == 2 && f[0] == "H" && !root_seen {
+            if !safe_field(f[1]) || f[1] == "bloodzen://blank" ||
+                b.library.visits.len() >= 256 || b.library.visits.contains(f[1]) { fail BadProfile {} }
+            b.library.visits.push(f[1].clone())
+        } else if f.len() == 2 && f[0] == "R" && !root_seen && b.library.restore {
+            if !f[1].is_empty() && !valid_root(f[1]) { fail BadProfile {} }
+            root_seen = true
+            same_root = p.root == f[1]
+        } else if f.len() == 4 && f[0] == "W" && root_seen {
+            if b.spaces.len() >= 16 || !safe_field(f[3]) || f[3].trim().is_empty() ||
+                std.sys.utf8_to_utf16_nul(f[3]).len() > 65 { fail BadProfile {} }
+            let id = saved_id(f[1], mut ids)?
+            let selected = field_number(f[2], MAX_SAVED_ID)?
+            b.spaces.push(Workspace { id, selected, name: f[3].clone(), tabs: [] })
+        } else if folders && f.len() == 4 && f[0] == "F" && !b.spaces.is_empty() {
+            let i = b.spaces.len() - 1
+            if !b.spaces[i].tabs.is_empty() || b.spaces[i].folders.len() >= 16 || !valid_folder_name(f[3]) { fail BadProfile {} }
+            let id = saved_id(f[1], mut ids)?
+            let folded = field_number(f[2], 1)?
+            b.spaces[i].folders.push(TabFolder { id, name: f[3].clone(), collapsed: folded == 1 })
+        } else if !b.spaces.is_empty() && ((f.len() == 4 && (f[0] == "T" || (pins && f[0] == "P"))) ||
+            (folders && f.len() == 5 && f[0] == "M")) {
+            let offset = f.len() - 4
+            if tabs >= 64 || !safe_field(f[3 + offset]) { fail BadProfile {} }
+            let id = saved_id(f[1 + offset], mut ids)?
+            let y = field_number(f[2 + offset], 5000000)?
+            let i = b.spaces.len() - 1
+            let tab = saved_tab(p, same_root, f[3 + offset], id, y.to_i32())
+            if offset == 1 {
+                let key = field_number(f[1], MAX_SAVED_ID)?
+                if folder_index(b.spaces[i], key) == b.spaces[i].folders.len() { fail BadProfile {} }
+                tab.folder = key
+            }
+            tab.pinned = f[0] == "P"
+            if tab.pinned && pinned_count(b.spaces[i]) != b.spaces[i].tabs.len() { fail BadProfile {} }
+            b.spaces[i].tabs.push(move tab)
+            tabs += 1
+        } else { fail BadProfile {} }
+    }
+    if !b.library.restore {
+        if b.active != 0 { fail BadProfile {} }
+        let fresh = start()
+        fresh.policy = p.clone()
+        fresh.library = move b.library
+        return fresh
+    }
+    if space_index(b) >= b.spaces.len() { fail BadProfile {} }
+    for space in b.spaces {
+        if tab_index(space) >= space.tabs.len() { fail BadProfile {} }
+    }
+    for id in ids { b.next_id = std.num.max(b.next_id, id + 1) }
+    b
+}

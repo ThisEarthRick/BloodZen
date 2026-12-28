@@ -1,0 +1,110 @@
+namespace bloodzen
+
+// Tests for sidebar drag targeting, slide animation timing, overlay geometry,
+// sidebar width and height limits, hover markers, status line geometry and
+// empty-sidebar tab behavior.
+
+// Drop row calculation splits tabs at row midpoints, appends past the end,
+// selects whole workspace rows and rejects invalid geometry.
+test "drag targets distinguish insertion gaps and workspace rows after scrolling" {
+    assert drop_row(TABS, 18, 3, 38, 8).row == 3
+    assert drop_row(TABS, 19, 3, 38, 8).row == 4
+    assert drop_row(TABS, 220, 0, 38, 3).row == 3
+    assert drop_row(SPACES, 37, 2, 38, 4).row == 2
+    assert drop_row(SPACES, 38, 2, 38, 4).row == 3
+    assert drop_row(SPACES, 76, 2, 38, 4).list == 0
+    assert drop_row(TABS, -1, 0, 38, 2).list == 0
+    assert drop_row(TABS, 0, 0, 0, 2).list == 0
+}
+
+// Smoothstep animation starts at from_x, reaches the midpoint halfway, stops at
+// its target and works in both directions.
+test "sidebar slide follows elapsed time in both directions and stops at its target" {
+    let opening = SidebarSlide { active: true, start: 100, from_x: -320, to_x: 0 }
+    assert slide_position(opening, 50) == -320
+    assert slide_position(opening, 100 + SLIDE_NS / 4) == -270
+    assert slide_position(opening, 100 + SLIDE_NS / 2) == -160
+    assert slide_position(opening, 100 + SLIDE_NS) == 0
+    let closing = SidebarSlide { active: true, start: 200, from_x: -160, to_x: -320 }
+    assert slide_position(closing, 200) == -160
+    assert slide_position(closing, 200 + SLIDE_NS / 2) == -240
+    assert slide_position(closing, 200 + 2 * SLIDE_NS) == -320
+}
+
+// The overlay keeps page geometry fixed, pinned adds one pixel, sidebar widths
+// clamp to window space and the sidebar control list includes only sidebar items.
+test "sidebar overlay preserves page geometry and sidebar width is constrained" {
+    assert page_left(HIDDEN, 204) == page_left(PEEK, 440)
+    assert page_left(PINNED, 320) == 321
+    assert limited_sidebar(1000, 0) == 240
+    assert limited_sidebar(1000, 340) == 340
+    assert limited_sidebar(580, 340) == 204
+    assert limited_sidebar(1000, 1) == 204
+    assert limited_sidebar(1920, 1200) == 440
+    assert limited_sidebar(740, 440) == 364
+    assert !sidebar_control(TOGGLE_SIDE) && !sidebar_control(CANVAS)
+    assert sidebar_control(TABS) && sidebar_control(SPLITTER)
+}
+
+// At window widths 580-1920 the default sidebar leaves room for navigation
+// buttons, the address bar and page content.
+test "sidebar leaves room for navigation and content across window widths" {
+    let widths: Vec<i32> = [580, 720, 800, 1000, 1920]
+    for width in widths {
+        let side = sidebar_width(width)
+        assert side - 118 >= 78
+        assert side - 64 >= 140
+        assert width - side - 9 >= 367
+        assert side <= 240
+    }
+}
+
+// Workspace list height stays 38-152 px in 38 px rows and leaves at least one
+// tab row at every tested window height.
+test "workspace editor leaves a complete tab row at minimum height" {
+    let heights: Vec<i32> = [400, 499, 500, 599, 600, 699, 700, 1080]
+    for height in heights {
+        let spaces = workspace_height(height, 16)
+        assert spaces >= 38 && spaces <= 152 && spaces % 38 == 0
+        assert height - (168 + spaces + 16) - 116 >= 38
+        assert workspace_height(height, 1) == 38
+    }
+}
+
+// Hover markers match row+1 and negative close-strip markers, and ignore
+// other rows.
+test "sidebar list hover covers tab close strips and library rows" {
+    assert list_hover(3, 2)
+    assert list_hover(-3, 2)
+    assert !list_hover(2, 2)
+    assert !list_hover(0, 0)
+    assert !list_hover(-4, 2)
+}
+
+// Status text moves beside a pinned sidebar and keeps fixed page margins when
+// the sidebar overlays.
+test "status line stays beside the page while the sidebar overlays" {
+    assert status_left(PINNED, 240) == 241
+    assert status_left(HIDDEN, 240) == 124
+    assert status_left(PEEK, 240) == 124
+    assert status_width(PINNED, 240, 1000) == 751
+    assert status_width(HIDDEN, 240, 1000) == 868
+    assert status_width(PEEK, 240, 1000) == 868
+}
+
+// Closing the last tab shows one reusable blank target; opening tabs reuses
+// that slot and keeps the selection.
+test "empty sidebar reuses the blank navigation target once" {
+    let b = start()
+    close_sidebar_tab(mut b)
+    let replacement = b.spaces[0].selected
+    assert b.spaces[0].empty_view
+    close_sidebar_tab(mut b)
+    assert b.spaces[0].selected == replacement
+    assert open_sidebar_tab(mut b) == ""
+    assert !b.spaces[0].empty_view && tab_count(b) == 1
+    assert b.spaces[0].selected == replacement
+    assert open_sidebar_tab(mut b) == "" && tab_count(b) == 2
+    close_sidebar_tab(mut b)
+    assert !b.spaces[0].empty_view && b.spaces[0].selected == replacement
+}

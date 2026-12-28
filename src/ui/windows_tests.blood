@@ -1,0 +1,66 @@
+namespace bloodzen
+
+// Windows UI unit tests for frame hit testing, tab close strips and real
+// integrated caption buttons.
+
+// Resize edges and corners return their hit-test codes at 96 DPI, are disabled
+// when zoomed, keep caption drag areas between the sidebar and caption buttons,
+// and decode signed packed mouse coordinates.
+test "custom frame reserves all resize edges and corners" {
+    assert frame_zone(0, 0, 900, 600, 96, false, 225) == 13
+    assert frame_zone(400, 0, 900, 600, 96, false, 225) == 12
+    assert frame_zone(899, 0, 900, 600, 96, false, 225) == 14
+    assert frame_zone(0, 300, 900, 600, 96, false, 225) == 10
+    assert frame_zone(899, 300, 900, 600, 96, false, 225) == 11
+    assert frame_zone(0, 599, 900, 600, 96, false, 225) == 16
+    assert frame_zone(400, 599, 900, 600, 96, false, 225) == 15
+    assert frame_zone(899, 599, 900, 600, 96, false, 225) == 17
+    assert frame_zone(0, 0, 900, 600, 96, true, 225) == 1
+    assert frame_zone(500, 22, 900, 600, 96, true, 225) == 2
+    assert frame_zone(500, 22, 900, 600, 144, false, 225) == 2
+    assert frame_zone(800, 22, 900, 600, 96, false, 225) == 1
+    assert frame_zone(100, 22, 900, 600, 96, false, 48) == 2
+    assert frame_zone(300, 22, 900, 600, 96, false, 340) == 1
+    assert frame_zone(50, 22, 900, 600, 96, false, 225) == 1
+    assert signed_word(-1) == -1 && mouse_y(-1) == -1
+    assert signed_word(65535) == -1 && mouse_y(65535) == 0
+}
+
+// Tab close strips follow the scrolled top row, respect row height at higher
+// DPI and ignore empty space outside rows.
+test "tab close strip follows the scrolled row and ignores empty space" {
+    let bounds = Rect { right: 220, bottom: 152 }
+    assert tab_hit(187, 0, bounds, 4, 38, 7, 96) == 5
+    assert tab_hit(188, 0, bounds, 4, 38, 7, 96) == -5
+    assert tab_hit(219, 38, bounds, 4, 38, 7, 96) == -6
+    assert tab_hit(219, 114, bounds, 4, 38, 7, 96) == 0
+    assert tab_hit(220, 0, bounds, 0, 38, 7, 96) == 0
+    assert tab_hit(200, -1, bounds, 0, 38, 7, 96) == 0
+    assert tab_hit(180, 57, bounds, 0, 57, 7, 144) == -2
+}
+
+// On Windows, create a real shell window, add its controls, lay it out, call
+// WM_NCHITTEST for the drag strip and confirm caption buttons return HTCLIENT.
+@target(os: "windows")
+test "integrated caption buttons and drag surface share one client area" {
+    provide { Win32 } {
+        let w = create_shell()
+        assert w != 0
+        defer { let _close = Win32.send(w, 0x10, 0, 0) }
+        assert Win32.install(w, Win32.callback(), 1, 0) != 0
+        assert Win32.position(w, 0, 0, 0, 0, 0, 0x37) != 0
+        assert controls(w) && layout(w)
+        let frame = Rect {}
+        let client = Rect {}
+        assert Win32.frame(w, mut frame) != 0 && Win32.bounds(w, mut client) != 0
+        assert frame.bottom - frame.top == client.bottom
+        let y = frame.top + pixels(22, Win32.dpi(w).to_i32())
+        assert Win32.send(w, 0x84, 0, y.to_i64() * 65536 + (frame.left + client.right / 2).to_i64()) == 2
+        for id in [MINIMIZE, MAXIMIZE, EXIT_WINDOW] {
+            let box = Rect {}
+            assert Win32.frame(Win32.child(w, id), mut box) != 0
+            assert box.left > frame.left && box.right < frame.right && box.top < y && box.bottom > y
+            assert Win32.send(w, 0x84, 0, y.to_i64() * 65536 + box.left.to_i64()) == 1
+        }
+    }
+}

@@ -1,0 +1,405 @@
+namespace bloodzen
+
+// Native Win32 controls, window layout and text rendering for the shell.
+// Control IDs are constants used by clicks, menus and keyboard shortcuts.
+// `layout` places controls from logical 96-DPI coordinates, `lists` and
+// `library_rows` fill the sidebar, and `render` shows the current page or
+// preview. Sidebar drawing is in windows_theme.blood and mouse handling is in
+// windows_view.blood.
+
+// Control IDs: 1-20 are toolbar, sidebar, list and page controls; 21-32 are
+// library, caption and sidebar buttons.
+priv const BACK: i32 = 1
+priv const FORWARD: i32 = 2
+priv const RELOAD: i32 = 3
+priv const ADDRESS: i32 = 4
+priv const GO: i32 = 5
+priv const SPACES: i32 = 6
+priv const NAME: i32 = 7
+priv const CREATE: i32 = 8
+priv const TABS: i32 = 9
+priv const NEW_TAB: i32 = 10
+priv const CLOSE: i32 = 11
+priv const OPEN: i32 = 12
+priv const HEADING: i32 = 13
+priv const BODY: i32 = 14
+priv const STATUS: i32 = 15
+priv const SPACE_LABEL: i32 = 16
+priv const SHOW_TABS: i32 = 17
+priv const STAR: i32 = 21
+priv const SHOW_BOOKMARKS: i32 = 22
+priv const SHOW_HISTORY: i32 = 23
+priv const SETTINGS: i32 = 24
+priv const LOCAL_LABEL: i32 = 25
+priv const MINIMIZE: i32 = 26
+priv const MAXIMIZE: i32 = 27
+priv const EXIT_WINDOW: i32 = 28
+priv const TOGGLE_SIDE: i32 = 29
+priv const SIDE_PANEL: i32 = 30
+priv const SPLITTER: i32 = 31
+priv const NEW_FOLDER: i32 = 32
+priv const SOURCE: i32 = 19
+priv const NAME_LABEL: i32 = 18
+
+// Create one Win32 child control with WS_CHILD, WS_VISIBLE and WS_CLIPSIBLINGS
+// plus `flags`. EDIT controls get the Consolas font. Editable fields subclass
+// their window procedure and set a text limit (65 for workspace names, 2049
+// for addresses and source) so overlong input is rejected, not cut short.
+priv fn control(w: u64, id: i32, class_name: str, label: str, flags: u32) -> bool needs { Win32 } {
+    let child = Win32.create(0, std.sys.utf8_to_utf16_nul(class_name), std.sys.utf8_to_utf16_nul(label),
+        0x54000000 + flags, 0, 0, 1, 1, w, id.to_u64(), 0, 0)
+    if child == 0 { return false }
+    if class_name == "EDIT" {
+        let font = shell_font(Win32.dpi(w).to_i32(), 14, 400, "Consolas")
+        if font == 0 { return false }
+        let _font = Win32.send(child, 0x30, font, 1)
+    }
+    if class_name == "EDIT" && id != SOURCE {
+        if Win32.install(child, Win32.callback(), 2, id.to_u64()) == 0 { return false }
+        // Keep one extra unit so an overlong paste is rejected, never accepted as a prefix.
+        let limit: u64 = if id == NAME { 65 } else { 2049 }
+        let _limit = Win32.send(child, 0xc5, limit, 0)
+    }
+    true
+}
+
+// Create a standard push button child control.
+priv fn button(w: u64, id: i32, label: str) -> bool needs { Win32 } {
+    control(w, id, "BUTTON", label, 0x1000b)
+}
+
+// Create all child controls once. Buttons and edits come first, then the
+// workspace and tab lists, the sidebar panel and splitter, page widgets,
+// labels and caption buttons. Return false on the first failure.
+priv fn controls(w: u64) -> bool needs { Win32 } {
+    // Fixed-height owner-drawn lists keep native strings and selection.
+    let edit: u32 = 0x10080
+    let list: u32 = 0x210151
+    // WS_CLIPSIBLINGS keeps the page below the temporary sidebar. Children
+    // created first are above the panel, which in turn is above the page.
+    button(w, TOGGLE_SIDE, "Collapse sidebar") &&
+    button(w, STAR, "Bookmark") &&
+    button(w, BACK, "Back") &&
+    button(w, FORWARD, "Forward") &&
+    button(w, RELOAD, "Reload") &&
+    control(w, ADDRESS, "EDIT", "", edit) &&
+    button(w, GO, "Go") &&
+    control(w, SPACE_LABEL, "STATIC", "Workspaces", 13) &&
+    button(w, NAME_LABEL, "New workspace") &&
+    control(w, NAME, "EDIT", "", edit) &&
+    button(w, CREATE, "Add") &&
+    control(w, SPACES, "LISTBOX", "", list) &&
+    button(w, NEW_TAB, "+ New tab") &&
+    button(w, NEW_FOLDER, "+ Folder") &&
+    button(w, CLOSE, "Close tab") &&
+    control(w, TABS, "LISTBOX", "", list) &&
+    button(w, SHOW_TABS, "Tabs") &&
+    button(w, SHOW_BOOKMARKS, "Saved") &&
+    button(w, SHOW_HISTORY, "History") &&
+    button(w, SETTINGS, "Settings") &&
+    control(w, LOCAL_LABEL, "STATIC", "LOCAL ONLY", 13) &&
+    control(w, SPLITTER, "STATIC", "", 0x10d) &&
+    control(w, SIDE_PANEL, "STATIC", "", 0x10d) &&
+    control(w, SOURCE, "EDIT", "", 0x210844) &&
+    control(w, CANVAS, "STATIC", "", 0x1030e) &&
+    control(w, HEADING, "STATIC", "", 13) &&
+    control(w, BODY, "STATIC", "", 13) &&
+    button(w, OPEN, "Open a new tab") &&
+    control(w, STATUS, "STATIC", "", 13) &&
+    button(w, MINIMIZE, "Minimize") &&
+    button(w, MAXIMIZE, "Maximize") &&
+    button(w, EXIT_WINDOW, "Close window")
+}
+
+// Move and resize one child from logical 96-DPI units to device pixels. The
+// page canvas gets a rounded window region; on success Windows owns it. Force
+// a repaint because moving a control can leave stale pixels behind text.
+priv fn place(w: u64, id: i32, x: i32, y: i32, width: i32, height: i32, dpi: i32) -> bool needs { Win32 } {
+    let child = Win32.child(w, id)
+    if Win32.resize(child, x * dpi / 96, y * dpi / 96, width * dpi / 96, height * dpi / 96, 1) == 0 { return false }
+    if id == CANVAS {
+        let diameter = pixels(20, dpi)
+        let shape = Win32.round_region(0, 0, width * dpi / 96 + 1, height * dpi / 96 + 1, diameter, diameter)
+        if shape == 0 { return false }
+        // On success the window owns the region, including on later resizes.
+        if Win32.set_region(child, shape, 1) == 0 {
+            discard(shape)
+            return false
+        }
+    }
+    // MoveWindow can preserve stale pixels when centered text shifts.
+    repaint(child)
+    true
+}
+
+// True when the workspace/folder name editor is active. Its mode is stored in
+// the name field's user data.
+priv fn editing_space(w: u64) -> bool needs { Win32 } {
+    Win32.user_data(Win32.child(w, NAME), -21) != 0
+}
+
+// Show or hide the workspace name editor.
+priv fn workspace_editor(w: u64, visible: bool) -> bool needs { Win32 } {
+    name_editor(w, if visible { 1 } else { 0 }, "")
+}
+
+// Mode 1 adds a workspace, 2 creates a folder and 2 + folder ID renames it.
+// Store the mode in the name field, set its text, update the action button and
+// labels, lay out the window, focus the right control and select the old name
+// when renaming.
+priv fn name_editor(w: u64, mode: i64, name: str) -> bool needs { Win32 } {
+    let field = Win32.child(w, NAME)
+    let visible = mode != 0
+    let _old = Win32.set_data(field, -21, mode)
+    if !set_text(field, name) || !set_text(Win32.child(w, CREATE), if mode > 2 { "Save" } else { "Add" }) ||
+        !set_text(Win32.child(w, SPACE_LABEL), if mode > 2 { "Rename folder" } else if mode == 2 { "New folder" } else { "Workspaces" }) { return false }
+    if !set_text(Win32.child(w, NAME_LABEL), if visible { "Cancel" } else { "New workspace" }) || !layout(w) { return false }
+    let _focus = Win32.focus(if visible { field } else { Win32.child(w, NAME_LABEL) })
+    if mode > 2 { let _all = Win32.send(field, 0xb1, 0, -1) }
+    true
+}
+
+// Workspace list height in logical pixels: 38 px rows, at least one and at most
+// four, limited by the window height.
+priv fn space_rows(w: u64, height: i32) -> i32 needs { Win32 } {
+    workspace_height(height, Win32.send(Win32.child(w, SPACES), 0x18b, 0, 0).to_i32())
+}
+
+// A sidebar child control's intended position and size in logical 96-DPI units.
+@derive(Copy)
+priv struct SideBox {
+    id: i32
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+}
+
+// Build one SideBox entry.
+priv fn side_box(id: i32, x: i32, y: i32, width: i32, height: i32) -> SideBox {
+    SideBox { id, x, y, width, height }
+}
+
+// The status line starts after the sidebar only when it is pinned. While the
+// sidebar is hidden or peeking as an overlay, the page area keeps its place.
+// Logical x of the status line: after a pinned sidebar, else 124 px.
+priv fn status_left(mode: i64, side: i32) -> i32 {
+    if mode == PINNED { side + 1 } else { 124 }
+}
+
+// Logical width of the status line: window width minus a pinned sidebar, or
+// fixed 132 px margins when the sidebar overlays.
+priv fn status_width(mode: i64, side: i32, width: i32) -> i32 {
+    if mode == PINNED { width - side - 9 } else { width - 132 }
+}
+
+// Share exact client coordinates between resize and animation. Screen-space
+// rectangles can use different scales when a child crosses a monitor edge.
+// Position every sidebar control in one batched DeferWindowPos call so they
+// move together without flicker. `side` is the sidebar width in logical pixels,
+// `d` the DPI and `offset` a slide offset in device pixels. The workspace list
+// starts at y 128 (168 while editing) and the action buttons follow it. Store
+// the slide offset for later layout calls. Return false when a batch step fails.
+priv fn place_sidebar(w: u64, side: i32, height: i32, d: i32, offset: i32) -> bool needs { Win32 } {
+    let spaces = space_rows(w, height)
+    let start_y = if editing_space(w) { 168 } else { 128 }
+    let actions = start_y + spaces + 16
+    let col = (side - 20) / 3
+    let boxes = [
+        side_box(SIDE_PANEL, 6, 6, side - 6, height - 36),
+        side_box(SPLITTER, side - 9, 48, 9, height - 78),
+        side_box(SETTINGS, side - 46, height - 34, 34, 28),
+        side_box(STAR, 44, 6, 34, 36),
+        side_box(BACK, side - 118, 6, 36, 36),
+        side_box(FORWARD, side - 82, 6, 36, 36),
+        side_box(RELOAD, side - 46, 6, 36, 36),
+        side_box(GO, 12, 52, 30, 32),
+        side_box(ADDRESS, 44, 59, side - 64, 20),
+        side_box(SPACE_LABEL, 18, 96, side - 68, 30),
+        side_box(NAME_LABEL, side - 44, 96, 34, 30),
+        side_box(NAME, 18, 136, side - 88, 20),
+        side_box(CREATE, side - 58, 128, 48, 34),
+        side_box(SPACES, 10, start_y, side - 20, spaces),
+        side_box(NEW_TAB, 10, actions, side - 90, 36),
+        side_box(CLOSE, side - 70, actions, 60, 36),
+        side_box(NEW_FOLDER, side - 80, actions, 70, 36),
+        side_box(TABS, 10, actions + 38, side - 20, height - actions - 116),
+        side_box(SHOW_TABS, 10, height - 70, col, 34),
+        side_box(SHOW_BOOKMARKS, 10 + col, height - 70, col, 34),
+        side_box(SHOW_HISTORY, 10 + 2 * col, height - 70, col, 34),
+    ]
+    let batch = Win32.begin_moves(boxes.len().to_i32())
+    if batch == 0 { return false }
+    for box in boxes {
+        // SWP_NOZORDER | SWP_NOACTIVATE
+        batch = Win32.move_later(batch, Win32.child(w, box.id), 0, box.x * d / 96 + offset,
+            box.y * d / 96, box.width * d / 96, box.height * d / 96, 0x14)
+        if batch == 0 { return false }
+    }
+    if Win32.end_moves(batch) == 0 { return false }
+    remember_offset(w, offset)
+    true
+}
+
+// Lay out the whole window. Convert the client size to logical 96-DPI units.
+// Enforce a minimum 580x400 client area by resizing the window and keeping its
+// frame size. Place caption buttons, sidebar, page canvas, labels, source view
+// and status line. Show the name editor only when active and the sidebar is
+// visible. Repaint the window; return false on failure.
+priv fn layout(w: u64) -> bool needs { Win32 } {
+    let r = Rect {}
+    if Win32.bounds(w, mut r) == 0 { return false }
+    if r.right == 0 || r.bottom == 0 { return true }
+    let d = Win32.dpi(w).to_i32()
+    if d == 0 { return false }
+    let width = r.right * 96 / d
+    let height = r.bottom * 96 / d
+    // Correct undersized requests, including programmatic resizes. Keep the
+    // measured frame so borders and title bar do not consume the client area.
+    if (width < 580 || height < 400) && Win32.maximized(w) == 0 {
+        let frame = Rect {}
+        if Win32.frame(w, mut frame) == 0 { return false }
+        let extra_w = std.num.max(0, (580 * d + 95) / 96 - r.right)
+        let extra_h = std.num.max(0, (400 * d + 95) / 96 - r.bottom)
+        return Win32.position(w, 0, 0, 0, frame.right - frame.left + extra_w,
+            frame.bottom - frame.top + extra_h, 0x16) != 0
+    }
+    let side = current_sidebar(w, width)
+    let mode = sidebar_mode(w)
+    let adding = editing_space(w)
+    let left = page_left(mode, side)
+    let page = width - left - 8
+    let mid = (height + 18) / 2
+    let preview = Win32.user_data(Win32.child(w, HEADING), -21) == 1
+    for id in [SPACES, TABS] {
+        if Win32.send(Win32.child(w, id), 0x1a0, 0, (38 * d / 96).to_i64()) < 0 { return false }
+    }
+    let _name = Win32.show(Win32.child(w, NAME), if adding && mode != HIDDEN { 5 } else { 0 })
+    let _add = Win32.show(Win32.child(w, CREATE), if adding && mode != HIDDEN { 5 } else { 0 })
+    repaint(w)
+    let placed = set_text(Win32.child(w, MAXIMIZE), if Win32.maximized(w) == 0 { "Maximize" } else { "Restore" }) &&
+        place(w, MINIMIZE, width - 136, 6, 40, 34, d) &&
+        place(w, MAXIMIZE, width - 92, 6, 40, 34, d) &&
+        place(w, EXIT_WINDOW, width - 48, 6, 40, 34, d) &&
+        place(w, TOGGLE_SIDE, 8, 6, 34, 36, d) &&
+        place_sidebar(w, side, height, d, slide_offset(w)) &&
+        place(w, SOURCE, left + 16, 92, page - 32, height - 132, d) &&
+        place(w, CANVAS, left, 48, page, height - 78, d) &&
+        place(w, HEADING, left + 8, if preview { 50 } else { mid - 150 }, page - 16, if preview { 38 } else { 152 }, d) &&
+        place(w, BODY, left + 8, mid + 4, page - 16, 74, d) &&
+        place(w, OPEN, left + page / 2 - 94, mid + 78, 188, 38, d) &&
+        place(w, STATUS, status_left(mode, side), height - 29, status_width(mode, side, width), 28, d) &&
+        place(w, LOCAL_LABEL, 18, height - 29, 100, 28, d)
+    // The sidebar panel paints frames and separators itself. Windows can keep
+    // stale pixels when its width changes, so always repaint the full panel.
+    if placed { repaint(Win32.child(w, SIDE_PANEL)) }
+    placed
+}
+
+// Append one text row to a list box; true when Windows returns a row index.
+priv fn add_row(list: u64, label: str) -> bool needs { Win32 } {
+    Win32.append(list, 0x180, 0, std.sys.utf8_to_utf16_nul(label)) >= 0
+}
+
+// Fill the workspace and tab lists from the browser model. Workspace rows show
+// names. The tab list depends on the panel: Settings, Saved and History use
+// library_rows; an empty tab view hides the list; otherwise tabs and folders
+// are added with their row kinds (folder, collapsed folder, member, pinned)
+// and the selected row is highlighted. Show or hide the folder and close
+// buttons for the current panel and sidebar mode. Lay out again if the
+// workspace count changed.
+priv fn lists(w: u64, b: Browser) -> bool needs { Win32 } {
+    let spaces = Win32.child(w, SPACES)
+    let tabs = Win32.child(w, TABS)
+    let count = Win32.send(spaces, 0x18b, 0, 0)
+    let _clear_spaces = Win32.send(spaces, 0x184, 0, 0)
+    let _clear_tabs = Win32.send(tabs, 0x184, 0, 0)
+    for s in b.spaces {
+        if !add_row(spaces, s.name) { return false }
+    }
+    let i = space_index(b)
+    if count != b.spaces.len().to_i64() && !layout(w) { return false }
+    let empty = b.panel == .Tabs && b.spaces[i].empty_view && b.spaces[i].folders.is_empty()
+    let hidden = sidebar_mode(w) == HIDDEN
+    let _folder = Win32.show(Win32.child(w, NEW_FOLDER), if hidden || b.panel != .Tabs { 0 } else { 5 })
+    let _close = Win32.show(Win32.child(w, CLOSE), if hidden || b.panel == .Tabs { 0 } else { 5 })
+    let _tabs = Win32.show(tabs, if hidden || empty { 0 } else { 5 })
+    if empty {
+        return set_text(Win32.child(w, NEW_TAB), "+ New tab") && Win32.send(spaces, 0x186, i, 0) >= 0
+    }
+    if b.panel != .Tabs { return library_rows(w, b, tabs) }
+    if !set_text(Win32.child(w, NEW_TAB), "+ New tab") || !set_text(Win32.child(w, CLOSE), "Close tab") { return false }
+    let rows = sidebar_rows(b.spaces[i])
+    let selected = rows.len()
+    for row in 0..rows.len() {
+        let entry = rows[row]
+        if entry.selected { selected = row }
+        let index = entry.index
+        let kind: i64 = 0
+        if entry.tab == 0 {
+            kind = if b.spaces[i].folders[index].collapsed { FOLDED_ROW } else { FOLDER_ROW }
+            if !add_row(tabs, "${b.spaces[i].folders[index].name}  (${entry.count})") { return false }
+        } else {
+            if !add_row(tabs, tab_title(b.spaces[i].tabs[index])) { return false }
+            if b.spaces[i].tabs[index].pinned { kind = 1 }
+            else if entry.folder != 0 { kind = MEMBER_ROW }
+        }
+        if Win32.send(tabs, 0x19a, row, kind) < 0 { return false }
+    }
+    Win32.send(spaces, 0x186, i, 0) >= 0 &&
+    (selected == rows.len() || Win32.send(tabs, 0x186, selected, 0) >= 0)
+}
+
+// Update visible text and control states for the current tab. Show source view
+// for plain text or document info, the page canvas for HTML and welcome/blank
+// text otherwise. Set the reload/stop caption, back and forward enabled state,
+// address text (unless keep_input), headings, body and status line with
+// notice, error, loading, script or skipped-resource messages. Toggle the
+// preview heading layout when needed.
+priv fn render(w: u64, t: Tab, notice: str, keep_input: bool) -> bool needs { Win32 } {
+    let page = current(t)
+    let html = rendered(t)
+    let source = !html && !t.metadata.is_empty()
+    let loading = t.pending.id != 0
+    let old_preview = Win32.set_data(Win32.child(w, HEADING), -21, if source { 1 } else { 0 })
+    if (old_preview == 1) != source && !layout(w) { return false }
+    if !set_text(Win32.child(w, RELOAD), if loading { "Stop" } else { "Reload" }) { return false }
+    let _preview = Win32.show(Win32.child(w, SOURCE), if source { 5 } else { 0 })
+    let _body = Win32.show(Win32.child(w, BODY), if source || html || page == .Blank { 0 } else { 5 })
+    let _heading = Win32.show(Win32.child(w, HEADING), if html || page == .Blank { 0 } else { 5 })
+    let _canvas = Win32.show(Win32.child(w, CANVAS), if html { 5 } else { 0 })
+    if source {
+        let raw = if t.info_view { document_info(t) } else { t.preview.clone() }
+        let text = raw.replace("\r\n", "\n").replace("\n", "\r\n")
+        if !set_text(Win32.child(w, SOURCE), text) { return false }
+    }
+    let _back = Win32.enable(Win32.child(w, BACK), if t.cursor > 0 { 1 } else { 0 })
+    let _forward = Win32.enable(Win32.child(w, FORWARD), if can_forward(t) { 1 } else { 0 })
+    let _open = Win32.show(Win32.child(w, OPEN), if page == .Welcome { 5 } else { 0 })
+    let heading = match page {
+        .Welcome => "Welcome to BloodZen",
+        .About => "About BloodZen",
+        .Source { .. } => if t.info_view { "Document information" } else { t.metadata.clone() },
+        .Blank => "",
+    }
+    let body = match page {
+        .Welcome => "Local browsing with BloodEngine\r\n\r\nCtrl+L Address   Ctrl+B Saved   Ctrl+H History",
+        .Source { .. } => "",
+        .About => "BloodZen  /  BloodEngine  /  Blood 0.0.23\r\n\r\nTrusted files and configured loopback HTTP only.\r\nKeep passwords and sensitive data out.",
+        .Blank => "",
+    }
+    let status = if !notice.is_empty() { notice.clone() }
+        else if !t.error.is_empty() { t.error.clone() }
+        else if loading { "Loading local resource..." }
+        else if html && t.session.scripts.failed { "Script stopped. Ctrl+I for details." }
+        else if html && !t.session.scripts.code.is_empty() { "Trusted fixture scripts active   |   Ctrl+I info" }
+        else if html && t.session.doc.skipped > 0 { "Skipped ${t.session.doc.skipped} resources. Ctrl+I for details." }
+        else if t.info_view { "Document information   |   Ctrl+I to return" }
+        else if t.source_view { "Source preview   |   Ctrl+U to return" }
+        else if source { "Plain text preview" }
+        else { "" }
+    (keep_input || set_text(Win32.child(w, ADDRESS), if loading { t.pending.url.clone() } else if page == .Blank && t.history.len() == 1 { "" } else { address(page) })) &&
+    set_text(Win32.child(w, HEADING), heading) &&
+    set_text(Win32.child(w, BODY), body) &&
+    set_text(Win32.child(w, STATUS), status)
+}

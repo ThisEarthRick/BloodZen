@@ -1,0 +1,96 @@
+namespace bloodzen
+
+// GDI+ image decoding for PNG and JPEG resources. `Codec` wraps GDI+ startup,
+// in-memory streams, bitmap decoding, size queries and pixel reads. Pixels are
+// flattened onto white (alpha composited) and returned as a Raster. Native
+// structs `CodecOptions` and `BitmapHeader` match the Windows x64 ABI.
+
+// GdiplusStartupInput: version 1, no callback, no background thread suppression
+// and GDI+ internal use only.
+@repr(C)
+@derive(Copy)
+priv struct CodecOptions {
+    version: u32 = 1
+    callback: u64 = 0
+    suppress_thread: i32 = 0
+    internal_only: i32 = 1
+}
+
+// BITMAPINFOHEADER: 40-byte header for a 32-bit uncompressed DIB. A negative
+// height means top-down rows.
+@repr(C)
+@derive(Copy)
+priv struct BitmapHeader {
+    length: u32 = 40
+    width: i32
+    height: i32
+    planes: u16 = 1
+    bits: u16 = 32
+    compression: u32 = 0
+    bytes: u32 = 0
+    x_density: i32 = 0
+    y_density: i32 = 0
+    colors: u32 = 0
+    important: u32 = 0
+}
+
+// GDI+ flat API bindings: startup and shutdown, in-memory stream creation,
+// bitmap decode and dispose, dimensions and pixel reads.
+priv shareable extern service Codec {
+    fn startup(@ptr mut token: [u64], options: CodecOptions, output: u64) -> i32 = "GdiplusStartup"
+    fn shutdown(token: u64) = "GdiplusShutdown"
+    fn stream(@ptr bytes: [u8], length: u32) -> u64 = "SHCreateMemStream"
+    fn release(@ptr mut slot: [u64]) = "IUnknown_AtomicRelease"
+    fn decode(stream: u64, @ptr mut bitmap: [u64]) -> i32 = "GdipCreateBitmapFromStream"
+    fn width(bitmap: u64, @ptr mut n: [u32]) -> i32 = "GdipGetImageWidth"
+    fn height(bitmap: u64, @ptr mut n: [u32]) -> i32 = "GdipGetImageHeight"
+    fn pixel(bitmap: u64, x: i32, y: i32, @ptr mut color: [u32]) -> i32 = "GdipBitmapGetPixel"
+    fn dispose(bitmap: u64) -> i32 = "GdipDisposeImage"
+}
+
+// Release a COM IStream with IUnknown_AtomicRelease.
+priv fn free_stream(stream: u64) needs { Codec } {
+    let slot: Vec<u64> = [stream]
+    Codec.release(mut slot)
+}
+
+// Dispose a GDI+ bitmap.
+priv fn free_bitmap(bitmap: u64) needs { Codec } {
+    let _released = Codec.dispose(bitmap)
+}
+
+// Alpha-composite one color channel onto white:
+// (channel * alpha + 255 * (255 - alpha) + 127) / 255.
+priv fn on_white(channel: u32, alpha: u32) -> u32 {
+    (channel * alpha + 255 * (255 - alpha) + 127) / 255
+}
+
+// Decode an image Resource into a Raster. Check the file header first with
+// image_size, create a stream and GDI+ bitmap, and verify the decoded size
+// matches. Read every pixel, composite alpha onto white and build a 0x00RRGGBB
+// pixel. Poll `cancelled()` before each row. Return None on any failure (the
+// deferred cleanup frees the stream and bitmap).
+priv fn decode_image(data: Resource, cancelled: () -> bool) -> Option<Raster> needs { Codec } {
+    let size = image_size(data.media, data.bytes)?
+    let stream = Codec.stream(data.bytes, data.bytes.len().to_u32())
+    if stream == 0 { return .None }
+    defer free_stream(stream)
+    let slot: Vec<u64> = [0]
+    if Codec.decode(stream, mut slot) != 0 || slot[0] == 0 { return .None }
+    let bitmap = slot[0]
+    defer free_bitmap(bitmap)
+    let value: Vec<u32> = [0]
+    if Codec.width(bitmap, mut value) != 0 || value[0] != size.width.to_u32() ||
+        Codec.height(bitmap, mut value) != 0 || value[0] != size.height.to_u32() { return .None }
+    let pixels = Vec.with_capacity<u32>((size.width * size.height).to_u64())
+    for y in 0..size.height.to_u64() {
+        if cancelled() { return .None }
+        for x in 0..size.width.to_u64() {
+            if Codec.pixel(bitmap, x.to_i32(), y.to_i32(), mut value) != 0 { return .None }
+            let c = value[0]
+            let a = c / 16777216
+            pixels.push(on_white(c / 65536 % 256, a) * 65536 + on_white(c / 256 % 256, a) * 256 + on_white(c % 256, a))
+        }
+    }
+    .Some(Raster { size, pixels: move pixels })
+}

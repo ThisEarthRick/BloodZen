@@ -2,9 +2,9 @@
 
 | Field | Value |
 | --- | --- |
-| Document version | 0.6.0-dev |
-| Status | [Phase 6 prototypes](docs/PHASE-6.md) in progress on Windows x64. Public-web readiness and independent review remain open. |
-| Date | 2026-12-27 |
+| Document version | 0.7.0-dev |
+| Status | [Phase 6 prototypes](docs/PHASE-6.md) in progress on Windows x64, with [Phase 5 engine additions](docs/PHASE-5.md) including text fields. Public-web readiness and independent review remain open. |
+| Date | 2026-12-28 |
 | Target | Fully functional general-purpose desktop browser; current builds experimental |
 | Primary platform | Windows 11 (x86-64) |
 | Primary language | Blood |
@@ -91,7 +91,7 @@ The following requirements describe the target prototype. P0 is required for the
 | --- | --- | --- | --- |
 | UI-01 | Native Windows window | P0 | Opens, resizes and closes without crashing. |
 | UI-02 | Address bar | P0 | A supported URL can be entered and loaded. |
-| UI-03 | Vertical tabs | P1 | Create, activate and close tabs independently. |
+| UI-03 | Vertical tabs | P1 | Create, activate, close, pin, reorder, group and move tabs between workspaces. |
 | UI-04 | Workspaces | P1 | Create and switch named groups of tabs. |
 | NAV-01 | Navigation | P1 | Back, forward and reload operate on the active tab's history. |
 | NAV-02 | Navigation state | P0 | Loading, success and failure are visible in the UI. |
@@ -174,6 +174,8 @@ The initial prototype is not a secure browser. Limit it to trusted local fixture
 
 Following the owner-confirmed review, Phase 5 permits scripts only for HTML inside an explicitly trusted local fixture root selected with `--trusted-scripts` on this launch. Never grant permission through a saved profile, markup or a loopback server. Restrict module imports and script data reads to the same root and the [documented limits](docs/COMPATIBILITY.md).
 
+Single-line text field values are prototype form state. They are bounded, kept only in the current document and are not stored in the profile, history or session. Do not enter passwords, credentials or other secrets.
+
 Apply the same load policy to subresources, hyperlinks and session restoration. If content cannot be loaded safely within the prototype's supported capabilities, report the limitation instead of bypassing it.
 
 Blood's cryptography and TLS are explicitly unaudited. Do not expose its unaudited TLS implementation as a secure production transport. Keep HTTPS outside the initial prototype until an appropriate verified transport has been integrated and reviewed.
@@ -193,7 +195,17 @@ Before allowing general internet browsing, implement and review transport/certif
 
 ## 6. User interface
 
-The browser should provide an original, uncluttered visual identity. The initial layout contains a navigation toolbar, vertical tab list, workspace control and page viewport. Prefer Blood's native UI capabilities rather than an HTML-based application shell. Use keyboard-accessible controls and meaningful loading/error messages. Support window resizing and make the active tab and workspace clear.
+The sidebar can be pinned, resized or collapsed. Hovering at the left edge while collapsed temporarily overlays the sidebar without changing the document viewport. Save the requested width and pinned state independently of tab restoration. Do not persist temporary reveals or animation progress. Slide the sidebar in and out when Windows allows client-area animations. Reserve enough width for document content when resizing and keep sidebar shortcuts usable when collapsed.
+
+The tab context menu pins or unpins a tab without changing selection. Each workspace lists pinned tabs above regular tabs. Dragging shows an insertion line within the tab's group or highlights a destination workspace. A workspace drop appends the tab to its matching group without switching workspaces. Keep the tab ID and live navigation state across moves. Escape cancels the drag. Restore pins, tab order and selection per workspace when session restoration is enabled.
+
+Each workspace supports 16 named, single-level tab folders between pins and ungrouped tabs. Users can create, rename, collapse and expand folders, and drag tabs into, between and out of them. Collapsing hides the rows while retaining live pages and selection. A pinned tab moved into a folder becomes unpinned. Pinning or transferring a member to another workspace clears its membership. Session restoration includes folder names, order, membership and collapsed state.
+
+Dragging a heading reorders whole folders or appends the folder to another workspace with all its live tabs and collapse state intact. Reject moves that would exceed the destination folder limit or total tab limit before changing either workspace. Deleting a folder from its context menu ungroups all members without closing tabs or changing the selected page.
+
+BloodZen draws its own window controls and reserves the open strip above the page for dragging and double-clicking. Windows handles moving and resizing. Tab rows expose a close action on hover. A background close must preserve the active tab, including an unfinished address edit.
+
+The browser should provide an original, uncluttered visual identity. The left sidebar contains navigation, the address field, workspaces, vertical tabs and library controls. The viewport starts near the top edge beside it. Closing the last tab leaves an empty list backed by one blank navigation target. Prefer Blood's native UI capabilities rather than an HTML-based application shell. Use keyboard-accessible controls and meaningful loading/error messages. Support window resizing and make the active tab and workspace clear.
 
 The default Windows shell follows the [README visual direction](README.md#visual-identity-and-ui-direction). Native controls retain keyboard handling while Blood draws the dark surfaces, selection markers, focus outlines and built-in page artwork. Shell styles must stay separate from document rendering. Additional themes, compact mode, split view and quick previews remain future options.
 
@@ -211,7 +223,7 @@ The v0.1.0 release candidate must:
 
 No release claim should be made until these checks have actually been performed. This milestone is experimental and is not a public-web production readiness gate.
 
-## 8. Proposed repository organization
+## 8. Repository organization
 
 ```text
 BloodZen-Browser/
@@ -221,28 +233,70 @@ BloodZen-Browser/
   package.blood
   src/
     app/
-    ui/
+      main.blood                 # Entry, workers and service wiring
     browser/
-    engine/
-      html/
-      dom/
-      css/
-      layout/
-      render/
-      resource/
+      browser.blood              # Workspaces, tabs and browser state
+      controller.blood           # Load scheduling and result routing
+      diagnostics.blood          # Document information view data
+      folders.blood              # Tab folders
+      navigation.blood           # Pages, history and pending loads
+      tab_order.blood            # Pinned and grouped row order
+      browser_tests.blood  folder_tests.blood  tab_order_tests.blood
     storage/
+      profile.blood              # Library and profile encoding
+      profile_tests.blood
+    engine/
+      engine.blood               # Session boundary, styles, layout and actions
+      engine_tests.blood  interaction_tests.blood  engine_behavior_tests.blood
+      html/
+        html_tokenizer.blood  html_parser.blood
+      dom/
+        dom.blood  forms.blood  text_input.blood  text_input_tests.blood
+      css/
+        css_parser.blood  style.blood
+      layout/
+        layout.blood  display_list.blood
+      media/
+        images.blood  media.blood  image_tests.blood  media_tests.blood
+      script/
+        scripts.blood  js_parser.blood  js_eval.blood  js_values.blood
+        js_jobs.blood  js_dom.blood  canvas.blood  js_tests.blood
+      resource/
+        resource.blood  policy.blood  links.blood  web_address.blood
+        fixture.blood  http.blood  http_state.blood  subresources.blood
+        content_policy.blood  resource_tests.blood  network_tests.blood
+    ui/
+      ui.blood                   # Controls and layout
+      library_ui.blood           # Saved, History and Settings panels
+      brand.blood                # Vector mark and icon
+      windows_theme.blood        # Shell painting and hover markers
+      windows_frame.blood        # Caption hit tests, tab menus and close targets
+      windows_sidebar.blood      # Sidebar modes, peek and resizing
+      windows_slide.blood        # Sidebar animation
+      windows_tab_drag.blood     # Tab and folder dragging
+      windows_view.blood         # Page viewport, input and sound worker
+      brand_tests.blood  ui_tests.blood  windows_tests.blood
     platform/
+      metrics.blood              # Text measurement contract and Size
+      windows/
+        windows.blood            # Win32 API, window procedures and event loop
+        windows_paint.blood      # GDI text drawing and GDI metrics
+        windows_images.blood     # GDI+ image codec
+        windows_profile.blood    # Profile file adapter
+        windows_resolver.blood   # DNS diagnostic
+        windows_transport.blood  # WinHTTP diagnostic transport
+        windows_isolation.blood  # AppContainer diagnostic
   tests/
     fixtures/
   docs/
     research/
 ```
 
-The package uses Blood 0.0.23 and one `bloodzen` namespace. In `src/`, `main.blood` starts the shell, `windows.blood` receives native events and `ui.blood` manages controls and layout. The in-memory state in `browser.blood` and `navigation.blood` has no window dependencies. See `browser_tests.blood` for behavior and limits. `policy.blood` authorizes destinations. `fixture.blood` and `http.blood` return bounded results through `resource.blood`. `controller.blood` schedules work and routes results. `resource_tests.blood` covers policy, metadata, framing and navigation. The directories above are proposals for later phases.
+The package uses Blood 0.0.23 and one `bloodzen` namespace. Blood discovers nested source and test files, and the package entry remains `bloodzen.main` at `src/app/main.blood`. `browser/` holds tabs, workspaces, folders, navigation transitions and load scheduling. `storage/` holds the profile model and encoding. `engine/` is BloodEngine, split into HTML, DOM, CSS, layout, media, scripting and resource loading; its source files do not refer to browser, UI or storage types. `ui/` draws the native shell, brand, sidebar and viewport. `platform/` holds the text-measurement contract and Windows adapters for windowing, graphics, files, diagnostics and transport. Tests sit beside the modules they cover. The boundaries are conventions inside one namespace, not compiler-enforced access control.
 
 ## 9. Roadmap
 
-Phases 0 through 4 have automated Windows x64 coverage. See [verification notes](docs/research/windows.md) and the [compatibility manifest](docs/COMPATIBILITY.md). The shell supports built-in pages, explicitly configured fixtures and loopback HTTP. BloodEngine processes HTML through the tokenizer, tree builder, CSS parser, style resolution, layout and display list in `src/`. Windows draws a viewport bitmap with GDI. Controlled local subresources include linked stylesheets and bounded PNG/JPEG images. The versioned profile stores bookmarks, recent URLs, preferences and workspace sessions.
+Phases 0 through 4 have automated Windows x64 coverage. See [verification notes](docs/research/windows.md) and the [compatibility manifest](docs/COMPATIBILITY.md). The shell supports built-in pages, explicitly configured fixtures and loopback HTTP. BloodEngine processes HTML through the tokenizer, tree builder, CSS parser, style resolution, layout and display list in `src/engine/`. Windows draws a viewport bitmap with GDI. Controlled local subresources include linked stylesheets and bounded PNG/JPEG images. The versioned profile stores bookmarks, recent URLs, preferences and workspace sessions.
 
 | Phase | Deliverable | Exit criteria |
 | --- | --- | --- |
@@ -251,7 +305,7 @@ Phases 0 through 4 have automated Windows x64 coverage. See [verification notes]
 | 2 — Resource loading | Controlled loader | Local fixtures and permitted test-server HTTP can be loaded safely. |
 | 3 — Engine foundation | HTML/DOM/CSS/layout/paint | Render a known local page via BloodEngine and follow a link. |
 | 4 — Browser prototype | Persistent app features | Meet the P0/P1 v0.1.0 acceptance criteria. |
-| 5 — Engine expansion | Broader standards support | [Controlled applications](docs/PHASE-5.md) exercise native forms, responsive layout, original JavaScript, DOM events, async data, canvas and media with original local tests. |
+| 5 — Engine expansion | Broader standards support | [Controlled applications](docs/PHASE-5.md) exercise native forms including single-line text fields, responsive layout, original JavaScript, DOM events, async data, canvas and media with original local tests. |
 | 6 - Security and compatibility | Secure public-web readiness | [Evidence and open requirements](docs/PHASE-6.md) for verified transport, isolation, origin and permission policies, independent security review and owner approval. |
 | 7 - General-purpose release | Functional everyday browser | Representative modern workloads, compatibility suite, security and reliability release gates satisfied. |
 

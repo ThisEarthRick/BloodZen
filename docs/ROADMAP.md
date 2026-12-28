@@ -30,7 +30,7 @@ These gates represent development order, not a waterfall: security architecture,
 
 ## Phase 5 — Real interactive web platform
 
-The [Phase 5 controlled application milestone](PHASE-5.md) covers a bounded subset of each track. The table describes the broader targets. See [compatibility version 0.5.3](COMPATIBILITY.md) for the current boundaries.
+The [Phase 5 controlled application milestone](PHASE-5.md) covers a bounded subset of each track. The table describes the broader targets. See [compatibility version 0.7.0](COMPATIBILITY.md) for the current boundaries.
 
 | Track | Capabilities to implement |
 | --- | --- |

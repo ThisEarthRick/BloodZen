@@ -1,0 +1,96 @@
+namespace bloodzen
+
+// Form control state for a document: text values, checkboxes, radio groups,
+// labels and reset. Values live only in the current document and are bounded.
+// Geometry, painting and keyboard handling are in layout/ and ui/.
+
+// Maximum UTF-8 bytes for one single-line field value.
+priv const FIELD_BYTES: u64 = 256
+
+// Read the `value` attribute for a single-line field, flatten line breaks and
+// tabs to spaces, and cut to FIELD_BYTES on a UTF-8 boundary. Used by parsing
+// and by form reset.
+priv fn initial_field_value(attrs: Vec<Attribute>) -> str {
+    let value = attr(attrs, "value").replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    if value.len() <= FIELD_BYTES { return value }
+    let end = value.floor_char_boundary(FIELD_BYTES)
+    value[0..end].clone()
+}
+
+// Two radio inputs share a group only when both are radios in the same form
+// with the same nonempty name.
+priv fn same_group(a: Node, b: Node) -> bool {
+    a.radio && b.radio && a.form == b.form && !a.group.is_empty() && a.group == b.group
+}
+
+// Walk nodes in tree order. For checked radios, clear earlier radios in the
+// same group; collect controls and labels (at most 256 of each, including
+// disabled ones). Then link labels to controls by a `for` ID or by the first
+// control child. Fail with EngineLimit above the 256 limits.
+priv fn connect_controls(mut doc: Document) fails { EngineLimit } {
+    let controls: Vec<u64> = []
+    let labels: Vec<u64> = []
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].inert { continue }
+        if doc.nodes[i].tag == "label" { labels.push(i) }
+        if doc.nodes[i].control != 0 {
+            if doc.nodes[i].radio && doc.nodes[i].checked {
+                for previous in controls {
+                    if same_group(doc.nodes[i], doc.nodes[previous]) { doc.nodes[previous].checked = false }
+                }
+            }
+            controls.push(i)
+        }
+        if controls.len() > 256 || labels.len() > 256 { fail EngineLimit {} }
+    }
+    for label in labels {
+        if has_attr(doc.nodes[label].attrs, "for") {
+            let key = attr(doc.nodes[label].attrs, "for")
+            if key.is_empty() { continue }
+            for id in controls {
+                if attr(doc.nodes[id].attrs, "id") == key {
+                    doc.nodes[label].control = id
+                    break
+                }
+            }
+        } else {
+            for child in doc.nodes[label].children {
+                if doc.nodes[child].control != 0 {
+                    doc.nodes[label].control = doc.nodes[child].control
+                    break
+                }
+            }
+        }
+    }
+}
+
+// Set a control's checked state. Checking a radio first clears other radios in
+// its group; clearing a radio leaves the others unchanged.
+priv fn set_checked(mut doc: Document, id: u64, checked: bool) {
+    if checked && doc.nodes[id].radio && !doc.nodes[id].group.is_empty() {
+        for i in 0..doc.nodes.len() {
+            if same_group(doc.nodes[id], doc.nodes[i]) { doc.nodes[i].checked = false }
+        }
+    }
+    doc.nodes[id].checked = checked
+}
+
+// Restore every control owned by a form to its HTML defaults: checked follows
+// the `checked` attribute and text fields return to their initial value.
+// Update the document's storage estimate when a text value changes length.
+priv fn reset_form(mut doc: Document, form: u64) {
+    if form == 0 { return }
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].form != form { continue }
+        if doc.nodes[i].checkbox || doc.nodes[i].radio {
+            let initial = has_attr(doc.nodes[i].attrs, "checked")
+            set_checked(mut doc, i, initial)
+        }
+        if doc.nodes[i].text_input {
+            let initial = initial_field_value(doc.nodes[i].attrs)
+            doc.storage -= doc.nodes[i].value.len()
+            doc.storage += initial.len()
+            doc.nodes[i].value = move initial
+        }
+    }
+}
